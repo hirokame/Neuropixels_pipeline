@@ -36,7 +36,8 @@ from tqdm import tqdm
 REPO_ROOT = Path(__file__).resolve().parent
 SPIKE_TOOLS_ROOT = REPO_ROOT / "pipeline" / "spikeinterface_waveform_extraction"
 DEMO_SGLX_ROOT = REPO_ROOT / "DemoReadSGLXData"
-for _p in (SPIKE_TOOLS_ROOT, DEMO_SGLX_ROOT):
+POSTANALYSIS_ROOT = REPO_ROOT / "postanalysis"
+for _p in (SPIKE_TOOLS_ROOT, DEMO_SGLX_ROOT, POSTANALYSIS_ROOT):
     if str(_p) not in sys.path:
         sys.path.append(str(_p))
 
@@ -121,6 +122,150 @@ def discover_sessions(
     else:
         log(f"Found {len(sessions)} session(s)")
     return sessions
+
+
+def kilosort_input_file(session: Dict[str, Path]) -> Optional[Path]:
+    """The raw file Kilosort was actually run on (from run_ks_<session>.py, else the SI recording json)."""
+    import re
+    imec_dir = session["imec_dir"]
+    for cand in imec_dir.glob("run_ks_*.py"):
+        try:
+            m = re.search(r'ap_bin\s*=\s*r?"([^"]+)"', cand.read_text(errors="ignore"))
+            if m and m.group(1).strip():
+                pth = Path(m.group(1).strip())
+                local = imec_dir / pth.name
+                return local if local.exists() else pth
+        except Exception:
+            pass
+    js = imec_dir / "kilosort4" / "spikeinterface_recording.json"
+    if js.exists():
+        try:
+            import re as _re
+            hits = _re.findall(r'"([^"]*\.imec0\.ap\.bin)"', js.read_text(errors="ignore"))
+            if hits:
+                local = imec_dir / Path(hits[0]).name
+                return local if local.exists() else Path(hits[0])
+        except Exception:
+            pass
+    return None
+
+
+def raw_integrity(session: Dict[str, Path], n_samples: int = 15000, sync_seconds: float = 2.0) -> Dict[str, object]:
+    """Compare the t0 and tcat AP binaries at mid-file. In a healthy session CatGT (-gfix only) leaves the
+    data almost unchanged (r > 0.98). Some tcat files on this server were low-pass filtered (spike band
+    absent, r ~ 0.1): spikes sorted on t0 then fall on nothing when BombCell / SpikeInterface read tcat."""
+    import numpy as np
+    imec_dir = session["imec_dir"]
+    t0 = next((p for p in imec_dir.glob("*t0.imec0.ap.bin") if not p.name.startswith("._")), None)
+    tc = next((p for p in imec_dir.glob("*tcat.imec0.ap.bin") if not p.name.startswith("._")), None)
+    out: Dict[str, object] = {"t0": t0, "tcat": tc, "r": np.nan, "std_ratio": np.nan, "sync_identical": None, "same_length": None}
+    if t0 is None or tc is None:
+        return out
+    try:
+        n_chan = 385
+        for line in (t0.with_suffix(".meta")).read_text(errors="ignore").splitlines():
+            if line.startswith("nSavedChans="):
+                n_chan = int(line.split("=")[1])
+        n0 = os.path.getsize(t0) // (n_chan * 2)
+        n1 = os.path.getsize(tc) // (n_chan * 2)
+        out["same_length"] = bool(n0 == n1)
+        n = min(n0, n1)
+        a = np.memmap(t0, dtype=np.int16, mode="r", shape=(n0, n_chan))
+        b = np.memmap(tc, dtype=np.int16, mode="r", shape=(n1, n_chan))
+        i = n // 2
+        A = np.asarray(a[i:i + n_samples, :n_chan - 1]).astype(np.float64)
+        B = np.asarray(b[i:i + n_samples, :n_chan - 1]).astype(np.float64)
+        rs = [np.corrcoef(A[:, c], B[:, c])[0, 1] for c in range(0, n_chan - 1, 32) if A[:, c].std() > 0 and B[:, c].std() > 0]
+        out["r"] = float(np.nanmedian(rs)) if rs else np.nan
+        out["std_ratio"] = float(B.std() / (A.std() + 1e-9))
+        fs = 30000
+        m = int(sync_seconds * fs)
+        sa = np.asarray(a[i:i + m, n_chan - 1]); sb = np.asarray(b[i:i + m, n_chan - 1])
+        ea = np.where(np.diff((sa > 0).astype(int)) == 1)[0]; eb = np.where(np.diff((sb > 0).astype(int)) == 1)[0]
+        out["sync_identical"] = bool(len(ea) == len(eb) and np.all(ea == eb))
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def resolve_raw_file(session: Dict[str, Path], raw_pref: str) -> None:
+    """Decide which AP binary every downstream step (BombCell, SpikeInterface analyzer, LFP) reads.
+
+    'auto'  : the file Kilosort was sorted on, if it can be determined; otherwise tcat if it passes the
+              integrity check, else t0.
+    't0' / 'tcat' : force that file.
+    Sets session['ap_bin'] and session['raw_choice'].
+    """
+    imec_dir = session["imec_dir"]
+    t0 = next((p for p in imec_dir.glob("*t0.imec0.ap.bin") if not p.name.startswith("._")), None)
+    tc = next((p for p in imec_dir.glob("*tcat.imec0.ap.bin") if not p.name.startswith("._")), None)
+    ks_file = kilosort_input_file(session)
+    reason = ""
+    if raw_pref == "t0" and t0 is not None:
+        choice, reason = t0, "forced by --raw-file t0"
+    elif raw_pref == "tcat" and tc is not None:
+        choice, reason = tc, "forced by --raw-file tcat"
+    elif ks_file is not None and ks_file.exists():
+        choice, reason = ks_file, "file Kilosort was sorted on"
+    elif tc is not None and t0 is not None:
+        integ = raw_integrity(session)
+        if integ["r"] is not None and integ["r"] == integ["r"] and integ["r"] < 0.9:
+            choice, reason = t0, f"tcat failed integrity (r={integ['r']:.2f} vs t0): using t0"
+        else:
+            choice, reason = tc, "tcat passed integrity"
+    else:
+        choice, reason = (tc or t0), "only one file present"
+    if choice is not None and ks_file is not None and ks_file.exists() and choice.name != ks_file.name:
+        log(f"[{session['session_name']}] WARNING: raw file {choice.name} differs from the file Kilosort sorted ({ks_file.name}); spike times will not match its samples")
+    session["ap_bin"] = choice
+    session["ap_meta"] = choice.with_suffix(".meta") if choice is not None and choice.with_suffix(".meta").exists() else session["ap_meta"]
+    session["raw_choice"] = reason
+    log(f"[{session['session_name']}] raw file: {choice.name if choice else None} ({reason})")
+
+
+def load_raw_recording(session: Dict[str, Path], si):
+    """SpikeInterface recording of exactly session['ap_bin'] (never a folder scan, which can pick the wrong file)."""
+    from neo.rawio.spikeglxrawio import read_meta_file, extract_stream_info
+    import probeinterface
+    ap_bin = Path(session["ap_bin"])
+    meta_file = ap_bin.with_suffix(".meta")
+    meta = read_meta_file(meta_file)
+    info = extract_stream_info(meta_file, meta)
+    rec = si.BinaryRecordingExtractor(
+        file_paths=[str(ap_bin)], sampling_frequency=info["sampling_rate"], dtype="int16",
+        num_channels=info["num_chan"], gain_to_uV=info["channel_gains"], offset_to_uV=info["channel_offsets"])
+    probe = probeinterface.read_spikeglx(str(meta_file))
+    rec = rec.set_probe(probe)
+    # Phase-shift metadata: read_spikeglx computes inter_sample_shift from the meta file (independent of
+    # which binary it maps), so borrow it from a folder read and attach it to our explicit recording.
+    try:
+        import numpy as np
+        rec_glx = si.read_spikeglx(str(ap_bin.parent), stream_name="imec0.ap")
+        if "inter_sample_shift" in rec_glx.get_property_keys() and rec_glx.get_num_channels() == rec.get_num_channels():
+            rec.set_property("inter_sample_shift", np.asarray(rec_glx.get_property("inter_sample_shift")))
+    except Exception as e:
+        log(f"[{session['session_name']}] could not attach inter_sample_shift ({e}); phase shift will be skipped")
+    return rec
+
+
+def remove_bad_channels_guarded(rec, si, session_name: str, tag: str = "", max_bad_frac: float = 1 / 3):
+    """detect_bad_channels + remove_channels, but refuse to strip the recording when the detector flags more
+    than max_bad_frac of channels. On sessions with a large broadband common-mode signal (e.g. 4820_05292026)
+    the IBL psd_hf rule labels every channel "noise"; removing them all left 0 channels and the analyzer
+    crashed in estimate_sparsity (SharedMemory size 0)."""
+    import numpy as np
+    bad_ids, labels = si.detect_bad_channels(rec)
+    u, c = np.unique(labels, return_counts=True)
+    counts = ", ".join(f"{k}={v}" for k, v in zip(u, c))
+    n = rec.get_num_channels()
+    if len(bad_ids) == 0:
+        return rec
+    if len(bad_ids) > max_bad_frac * n:
+        log(f"[{session_name}] WARNING{tag}: detect_bad_channels flagged {len(bad_ids)}/{n} channels ({counts}); "
+            f"over {max_bad_frac:.0%} is unreliable (likely a global common-mode artifact), keeping all channels")
+        return rec
+    log(f"[{session_name}]{tag} removing {len(bad_ids)}/{n} bad channels ({counts})")
+    return rec.remove_channels(bad_ids)
 
 
 def run_channel_map(session: Dict[str, Path], matlab_bin: str, dry_run: bool) -> None:
@@ -303,6 +448,7 @@ def run_bombcell(
     matlab_bin: str,
     bombcell_root: Optional[Path],
     dry_run: bool,
+    overwrite: bool = False,
 ) -> None:
     ks_dir = session["ks_dir"]
     imec_dir = session["imec_dir"]
@@ -312,10 +458,22 @@ def run_bombcell(
     qlabel_path = bc_output_dir / "templates._bc_unit_labels.tsv"
 
     if bc_output_dir.exists():
-        log(f"[{session['session_name']}] BombCell output already exists, skipping BombCell")
-        return
+        if not overwrite:
+            log(f"[{session['session_name']}] BombCell output already exists, skipping BombCell (use --overwrite-bombcell to redo)")
+            return
+        # keep the previous run: rename instead of deleting
+        from datetime import datetime as _dt
+        stamp = _dt.now().strftime("%Y%m%d")
+        old = imec_dir / f"kilosort4qMetrics_old_{stamp}"
+        k = 1
+        while old.exists():
+            k += 1
+            old = imec_dir / f"kilosort4qMetrics_old_{stamp}_{k}"
+        log(f"[{session['session_name']}] --overwrite-bombcell: moving previous output to {old.name}")
+        if not dry_run:
+            bc_output_dir.rename(old)
     
-    should_run_matlab = not qlabel_path.exists()
+    should_run_matlab = overwrite or not qlabel_path.exists()
 
     # Auto-detect BombCell path if default is provided and invalid
     bc_path_final = bombcell_root
@@ -381,6 +539,7 @@ def run_spikeinterface_extract(
     python_bin: str,
     dry_run: bool,
     use_spikeinterface: bool,
+    overwrite: bool = False,
 ) -> None:
     fmt_args = {
         "python": python_bin,
@@ -394,8 +553,18 @@ def run_spikeinterface_extract(
 
     output_dir = session["imec_dir"] / "analyzer_beh"
     if output_dir.exists():
-        log(f"[{session['session_name']}] output folder already exists, skipping")
-        return
+        if not overwrite:
+            log(f"[{session['session_name']}] output folder already exists, skipping (use --overwrite-analyzer to rebuild)")
+            return
+        from datetime import datetime as _dt
+        old = session["imec_dir"] / f"analyzer_beh_old_{_dt.now().strftime('%Y%m%d')}"
+        k = 1
+        while old.exists():
+            k += 1
+            old = session["imec_dir"] / f"analyzer_beh_old_{_dt.now().strftime('%Y%m%d')}_{k}"
+        log(f"[{session['session_name']}] --overwrite-analyzer: moving previous analyzer_beh to {old.name}")
+        if not dry_run:
+            output_dir.rename(old)
     
     if template:
         cmd_str = template.format(**fmt_args)
@@ -416,12 +585,17 @@ def run_spikeinterface_extract(
         log(f"[{session['session_name']}] missing ap.bin; cannot build analyzer")
         return
 
-    # Load main recording using read_spikeglx, which correctly handles metadata
-    # like inter_sample_shift required for phase correction.
+    # Load exactly the raw file chosen by resolve_raw_file (the one Kilosort was sorted on). A folder scan
+    # (read_spikeglx on the imec dir) can silently pick tcat over t0; on this server several tcat files are
+    # low-pass filtered, which produced meaningless waveforms and template metrics.
+    if dry_run:
+        log(f"[{session['session_name']}] dry-run: would build analyzer_beh from {Path(session['ap_bin']).name}")
+        return
     try:
-        rec_main = si.read_spikeglx(str(session["imec_dir"]), stream_name="imec0.ap")
+        log(f"[{session['session_name']}] analyzer raw file: {Path(session['ap_bin']).name}")
+        rec_main = load_raw_recording(session, si)
     except Exception as e:
-        log(f"[{session['session_name']}] Error loading SpikeGLX recording: {e}")
+        log(f"[{session['session_name']}] Error loading raw recording: {e}")
         return
 
     if rec_main.get_num_segments() > 1:
@@ -431,11 +605,11 @@ def run_spikeinterface_extract(
 
     log(f"[{session['session_name']}] Applying preprocessing...")
     rec_main = si.highpass_filter(rec_main, freq_min=400.)
-    bad_channel_ids, channel_labels = si.detect_bad_channels(rec_main)
-    if len(bad_channel_ids) > 0:
-        rec_main = rec_main.remove_channels(bad_channel_ids)
+    rec_main = remove_bad_channels_guarded(rec_main, si, session["session_name"])
     if "inter_sample_shift" in rec_main.get_property_keys():
-        rec_main = si.phase_shift(rec_main)
+        # Pass the shifts as an argument: properties are dropped when the recording is pickled for the
+        # n_jobs worker processes, and phase_shift would then fail in each worker.
+        rec_main = si.phase_shift(rec_main, inter_sample_shift=rec_main.get_property("inter_sample_shift"))
     else:
         log(f"[{session['session_name']}] WARNING: 'inter_sample_shift' missing. Skipping phase_shift.")
     rec_main = si.common_reference(rec_main, operator="median", reference="global")
@@ -507,9 +681,7 @@ def run_spikeinterface_extract(
                 
                 # Apply same preprocessing to g1 recording
                 rec_g1 = si.highpass_filter(rec_g1, freq_min=400.)
-                bad_channel_ids_g1, _ = si.detect_bad_channels(rec_g1)
-                if len(bad_channel_ids_g1) > 0:
-                    rec_g1 = rec_g1.remove_channels(bad_channel_ids_g1)
+                rec_g1 = remove_bad_channels_guarded(rec_g1, si, session["session_name"], tag=" (g1)")
                 if "inter_sample_shift" in rec_g1.get_property_keys():
                     rec_g1 = si.phase_shift(rec_g1)
                 else:
@@ -778,9 +950,9 @@ def build_spike_mask(
         np.save(ks_dir / "spike_mask.npy", mask)
 
 
-def export_waveforms_and_metrics(session: Dict[str, Path], dry_run: bool) -> None:
+def export_waveforms_and_metrics(session: Dict[str, Path], dry_run: bool, overwrite: bool = False) -> None:
     ks_dir = session["ks_dir"]
-    if (ks_dir / "ACC.npy").exists():
+    if (ks_dir / "ACC.npy").exists() and not overwrite:
         log(f"[{session['session_name']}] ACC.npy already exists, skipping export")
         return
 
@@ -873,8 +1045,23 @@ def export_waveforms_and_metrics(session: Dict[str, Path], dry_run: bool) -> Non
 
     df_metrics = tm.get_data()
     locs = ul.get_data()
+    # SpikeInterface centre-of-mass locations collapse when many channels were removed as bad (12 of 25 open-field
+    # sessions had most units within 5 um of each other). Kilosort's per-spike positions are robust; use their
+    # per-unit median as x / y and keep the SpikeInterface values as x_si / y_si.
+    df_metrics["x_si"] = locs[:, 0]
+    df_metrics["y_si"] = locs[:, 1]
     df_metrics["x"] = locs[:, 0]
     df_metrics["y"] = locs[:, 1]
+    sp_path = ks_dir / "spike_positions.npy"
+    sc_path = ks_dir / "spike_clusters.npy"
+    if sp_path.exists() and sc_path.exists():
+        sp_pos = np.load(sp_path)
+        sp_clu = np.load(sc_path).ravel()
+        ks_xy = {int(uid): np.median(sp_pos[sp_clu == int(uid)], axis=0) for uid in unit_ids_list if np.any(sp_clu == int(uid))}
+        df_metrics["x"] = [ks_xy.get(int(uid), (locs[i, 0], locs[i, 1]))[0] for i, uid in enumerate(unit_ids_list)]
+        df_metrics["y"] = [ks_xy.get(int(uid), (locs[i, 0], locs[i, 1]))[1] for i, uid in enumerate(unit_ids_list)]
+    else:
+        log(f"[{session['session_name']}] spike_positions.npy missing; unit x/y are SpikeInterface centre-of-mass")
     df_metrics.index.name = "unit_id"
     df_metrics.to_csv(ks_dir / "template_metrics.csv", index=True)
     np.save(ks_dir / "ACC.npy", ccg_dict)
@@ -887,14 +1074,22 @@ def export_waveforms_and_metrics(session: Dict[str, Path], dry_run: bool) -> Non
     log(f"[{session['session_name']}] waveform exports written to {ks_dir}")
 
 
-def classify_cells(session: Dict[str, Path], dry_run: bool) -> None:
+def classify_cells(session: Dict[str, Path], dry_run: bool, overwrite: bool = False) -> None:
     ks_dir = session["ks_dir"]
     metrics_path = ks_dir / "template_metrics.csv"
     wf_path = ks_dir / "waveform_beh_average.npy"
     
-    if (ks_dir / "unit_classification_rulebased.csv").exists():
-        log(f"[{session['session_name']}] classification already exist, skipping classification")
-        return
+    out_csv_existing = ks_dir / "unit_classification_rulebased.csv"
+    if out_csv_existing.exists():
+        try:
+            with open(out_csv_existing, "r", encoding="utf-8") as _f:
+                _header = _f.readline()
+        except Exception:
+            _header = ""
+        if "classifier_version" in _header and not overwrite:
+            log(f"[{session['session_name']}] classification (v2) already exists, skipping classification")
+            return
+        log(f"[{session['session_name']}] found waveform-only (v1) classification; re-classifying with firing-pattern criteria")
     if not metrics_path.exists() or not wf_path.exists():
         log(f"[{session['session_name']}] missing metrics or waveforms, skip classification")
         return
@@ -918,24 +1113,30 @@ def classify_cells(session: Dict[str, Path], dry_run: bool) -> None:
 
     wf_dict = np.load(wf_path, allow_pickle=True).item()
 
-    def classify_row(row: pd.Series) -> str:
-        ptv = row["peak_to_valley"] * 1000
-        hfw = row["half_width"] * 1000
-        if ptv < 0.42 and hfw < 0.42:
-            return "FSI"
-        if ptv >= 0.42 and ptv < 1.5 and hfw < 0.75:
-            return "MSN"
-        return "Other"
+    # v2 classifier: waveform + firing pattern (see postanalysis/cell_typing.py). Waveform alone
+    # labelled axon-like spikes (<0.2 ms) as FSI and had no TAN class.
+    from cell_typing import classify_units, CELL_TYPE_COLORS  # type: ignore
 
-    metrics["cell_type"] = metrics.apply(classify_row, axis=1)
+    spk_path = ks_dir / "spike_seconds_adj.npy"
+    if not spk_path.exists():
+        spk_path = ks_dir / "spike_seconds.npy"
+    clu_path = ks_dir / "spike_clusters.npy"
+    if not spk_path.exists() or not clu_path.exists():
+        log(f"[{session['session_name']}] missing spike times/clusters, skip classification")
+        return
+    typed = classify_units(metrics, np.load(spk_path).ravel(), np.load(clu_path).ravel(),
+                           unit_ids=metrics["unit_id"].values)
+    metrics = metrics.drop(columns=[c for c in typed.columns if c in metrics.columns and c != "unit_id"])
+    metrics = metrics.merge(typed, on="unit_id", how="left")
 
     if dry_run:
         log(f"[{session['session_name']}] dry-run: not writing classification outputs")
         return
 
-    colors = {"FSI": "C1", "MSN": "C0", "Other": "C2"}
+    colors = CELL_TYPE_COLORS
+    all_types = ("MSN", "FSI", "TAN", "UIN", "Axon", "Other")
     plt.figure(figsize=(8, 6))
-    for ct in ("FSI", "MSN", "Other"):
+    for ct in all_types:
         idx = metrics["cell_type"] == ct
         plt.scatter(
             metrics.loc[idx, "peak_to_valley"] * 1000,
@@ -954,13 +1155,13 @@ def classify_cells(session: Dict[str, Path], dry_run: bool) -> None:
     plt.close()
 
     plt.figure(figsize=(12, 5))
-    for ct in ("MSN", "FSI", "Other"):
+    for ct in all_types:
         unit_ids = metrics.loc[metrics["cell_type"] == ct, "unit_id"]
         waveforms = [wf_dict[uid] for uid in unit_ids if uid in wf_dict and wf_dict[uid] is not None]
         if not waveforms:
             continue
         mean_wf = sum(waveforms) / len(waveforms)
-        plt.plot(mean_wf, label=ct)
+        plt.plot(mean_wf, label=f"{ct} (n={len(waveforms)})", color=colors.get(ct))
     plt.xlabel("Sample")
     plt.ylabel("Amplitude")
     plt.title("Average Waveform by Cell Type")
@@ -970,16 +1171,22 @@ def classify_cells(session: Dict[str, Path], dry_run: bool) -> None:
     plt.close()
 
     out_csv = ks_dir / "unit_classification_rulebased.csv"
-    metrics[["unit_id", "peak_to_valley", "half_width", "cell_type"]].to_csv(out_csv, index=False)
+    keep_cols = ["unit_id", "peak_to_valley", "half_width", "cell_type", "firing_rate", "prop_long_isi",
+                 "post_spike_suppression_ms", "cv2", "burst_index", "n_spikes", "classifier_version"]
+    metrics[[c for c in keep_cols if c in metrics.columns]].to_csv(out_csv, index=False)
     log(f"[{session['session_name']}] classification saved to {out_csv}")
 
 
-def run_lfp_csd(session: Dict[str, Path], dry_run: bool) -> None:
+def run_lfp_csd(session: Dict[str, Path], dry_run: bool, lfp_reference: str = "none", overwrite: bool = False) -> None:
     imec_dir = session["imec_dir"]
     lfp_dir = imec_dir / "LFP"
     if lfp_dir.exists():
-        log(f"[{session['session_name']}] LFP already exists, skipping")
-        return
+        if not overwrite:
+            log(f"[{session['session_name']}] LFP already exists, skipping (use --overwrite-lfp to rebuild)")
+            return
+        log(f"[{session['session_name']}] --overwrite-lfp: removing existing {lfp_dir}")
+        if not dry_run:
+            shutil.rmtree(lfp_dir)
 
     log(f"[{session['session_name']}] Extracting LFP to {lfp_dir}")
     if dry_run:
@@ -994,11 +1201,12 @@ def run_lfp_csd(session: Dict[str, Path], dry_run: bool) -> None:
         log(f"[{session['session_name']}] SpikeInterface, matplotlib, or scipy not found: {e}")
         return
 
-    # Load recording (use original to ensure metadata like inter_sample_shift is correct)
+    # Load exactly the chosen raw file (see resolve_raw_file); never scan the folder.
     try:
-        rec = si.read_spikeglx(str(imec_dir), stream_name="imec0.ap")
+        log(f"[{session['session_name']}] LFP raw file: {Path(session['ap_bin']).name}")
+        rec = load_raw_recording(session, si)
     except Exception as e:
-        log(f"[{session['session_name']}] Error loading SpikeGLX recording for LFP: {e}")
+        log(f"[{session['session_name']}] Error loading raw recording for LFP: {e}")
         return
 
     if rec.get_num_segments() > 1:
@@ -1013,13 +1221,26 @@ def run_lfp_csd(session: Dict[str, Path], dry_run: bool) -> None:
     # 1. Phase shift (if available)
     if "inter_sample_shift" in rec.get_property_keys():
         log(f"[{session['session_name']}] Applying phase shift")
-        rec = si.phase_shift(rec)
+        rec = si.phase_shift(rec, inter_sample_shift=rec.get_property("inter_sample_shift"))
     else:
         log(f"[{session['session_name']}] 'inter_sample_shift' not found, skipping phase shift")
     
-    # 2. Common Median Reference
-    log(f"[{session['session_name']}] Applying Common Median Reference")
-    rec = si.common_reference(rec, operator="median", reference="global")
+    # 2. Referencing. LFP is spatially broad, so a GLOBAL median over all four shanks subtracts
+    # real signal (shared beta/delta) and should not be used for power / coherence / DA-LFP analyses.
+    # Default is now no software re-reference (hardware reference only); bipolar/CSD derivations in
+    # LFPDataLoader are unaffected by this choice. 'shank_median' removes per-shank common noise.
+    if lfp_reference == "global_median":
+        log(f"[{session['session_name']}] Applying GLOBAL common median reference (legacy)")
+        rec = si.common_reference(rec, operator="median", reference="global")
+    elif lfp_reference == "shank_median":
+        log(f"[{session['session_name']}] Applying per-shank common median reference")
+        _x = rec.get_channel_locations()[:, 0]
+        _sh = (_x // 200).astype(int)
+        _ids = rec.get_channel_ids()
+        _groups = [list(_ids[_sh == g]) for g in np.unique(_sh)]
+        rec = si.common_reference(rec, operator="median", reference="global", groups=_groups)
+    else:
+        log(f"[{session['session_name']}] No software re-reference for LFP (hardware reference only)")
     lfp_dir.mkdir(parents=True, exist_ok=True)
     rec_30s = rec.frame_slice(start_frame=0, end_frame=int(30 * rec.get_sampling_frequency()))
     rec_30s.save(folder=lfp_dir / "lfp_30s_cmr", overwrite=True, n_jobs=12, chunk_duration="2s", max_memory_per_bundle="4G", progress_bar=True)
@@ -1735,6 +1956,7 @@ def run_rastermap(
 
 def parse_steps(step_arg: str) -> List[str]:
     all_steps = [
+        "rawcheck",
         "catgt",
         "channelmap",
         "kilosort",
@@ -1822,6 +2044,16 @@ def main() -> None:
     parser.add_argument("--catgt-t-inline", action="store_true", default=False, help="Enable CatGT t_inline artifact correction")
     parser.add_argument("--ks-highpass-cutoff", type=float, default=400.0, help="Kilosort4 high-pass filter cutoff (Hz). Increase if you have high-frequency noise.")
     parser.add_argument("--ks-th-universal", type=float, default=8.0, help="Kilosort4 universal template threshold. Lower to find more units (default 9).")
+    parser.add_argument("--lfp-reference", choices=["none", "shank_median", "global_median"], default="none",
+                        help="Software reference applied before saving LFP. 'global_median' is the legacy behaviour and removes shared LFP.")
+    parser.add_argument("--raw-file", choices=["auto", "t0", "tcat"], default="auto",
+                        help="Which AP binary BombCell / SpikeInterface / LFP read. auto = the file Kilosort was sorted on "
+                             "(else tcat if it passes an integrity check against t0, else t0).")
+    parser.add_argument("--overwrite-analyzer", action="store_true",
+                        help="Rebuild analyzer_beh, template metrics and classification (old analyzer folder is renamed).")
+    parser.add_argument("--overwrite-bombcell", action="store_true",
+                        help="Re-run BombCell even if kilosort4qMetrics exists. The old folder is renamed, not deleted.")
+    parser.add_argument("--overwrite-lfp", action="store_true", help="Rebuild the LFP folder even if it exists.")
     parser.add_argument("--ks-th-learned", type=float, default=7.0, help="Kilosort4 learned template threshold. Lower to find more units (default 8).")
     parser.set_defaults(tagging=True)
     args = parser.parse_args()
@@ -1844,6 +2076,15 @@ def main() -> None:
             log(f"[{session['session_name']}] g1 folder; skipping all steps")
             continue
         log(f"=== Processing {session['session_name']} ===")
+        resolve_raw_file(session, args.raw_file)
+        if "rawcheck" in steps:
+            integ = raw_integrity(session)
+            ksf = kilosort_input_file(session)
+            r = integ.get("r")
+            verdict = ("n/a" if r != r else ("OK" if r >= 0.9 else "TCAT BAD (low-passed / mismatched)"))
+            log(f"[{session['session_name']}] RAWCHECK t0-vs-tcat r={r if r != r else round(r, 3)} std_ratio={integ.get('std_ratio') if integ.get('std_ratio') != integ.get('std_ratio') else round(integ.get('std_ratio'), 2)} "
+                f"same_length={integ.get('same_length')} sync_identical={integ.get('sync_identical')} kilosort_file={ksf.name if ksf else '?'} "
+                f"chosen={Path(session['ap_bin']).name if session['ap_bin'] else None} -> {verdict}")
         if "catgt" in steps:
             run_catgt(session, args.catgt_template, args.catgt_dir, args.dry_run, args.catgt_gfix, args.catgt_t_inline)
         if "channelmap" in steps:
@@ -1876,7 +2117,7 @@ def main() -> None:
         if "mask" in steps:
             build_spike_mask(session, args.stim_line, args.mask_tol_ms / 1000.0, args.dry_run)
         if "bombcell" in steps:
-            run_bombcell(session, args.matlab, args.bombcell_path, args.dry_run)
+            run_bombcell(session, args.matlab, args.bombcell_path, args.dry_run, overwrite=args.overwrite_bombcell)
         if "spikeinterface" in steps:
             run_spikeinterface_extract(
                 session,
@@ -1884,14 +2125,15 @@ def main() -> None:
                 args.python_bin,
                 args.dry_run,
                 args.use_spikeinterface_extract,
+                overwrite=args.overwrite_analyzer,
             )
         if "waveform_metrics" in steps:
-            export_waveforms_and_metrics(session, args.dry_run)
+            export_waveforms_and_metrics(session, args.dry_run, overwrite=args.overwrite_analyzer)
         if "classify" in steps:
-            classify_cells(session, args.dry_run)
+            classify_cells(session, args.dry_run, overwrite=args.overwrite_analyzer)
 
         if "lfp_csd" in steps:
-            run_lfp_csd(session, args.dry_run)
+            run_lfp_csd(session, args.dry_run, lfp_reference=args.lfp_reference, overwrite=args.overwrite_lfp)
 
         if "rastermap" in steps:
             subsets = get_rastermap_subsets(session)

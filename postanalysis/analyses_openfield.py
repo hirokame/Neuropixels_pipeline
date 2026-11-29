@@ -28,6 +28,88 @@ from data_loader import (
 
 logger = getLogger(__name__)
 
+
+def _session_post_analysis_root(paths: DataPaths) -> Path:
+    """Return a day-scoped output root to avoid cross-day overwrites."""
+    day_tag = str(paths.date_str) if getattr(paths, 'date_str', None) else 'unknown_day'
+    return paths.base_path / "post_analysis" / day_tag
+
+
+def _format_dashboard_value(value):
+    if isinstance(value, (np.floating, float)):
+        return f"{value:.4g}" if np.isfinite(value) else "nan"
+    if isinstance(value, (np.integer, int)):
+        return str(int(value))
+    return str(value)
+
+
+def _upsert_summary_row(csv_file: Path, row: dict, key_cols=('mouse', 'date')):
+    """Rewrite summary CSVs with a stable schema instead of appending mismatched rows."""
+    df_new = pd.DataFrame([row])
+
+    if csv_file.exists():
+        try:
+            df_existing = pd.read_csv(csv_file, on_bad_lines='skip')
+        except Exception as exc:
+            logger.warning(f"Could not read existing summary CSV {csv_file}: {exc}. Rebuilding it.")
+            df_existing = pd.DataFrame()
+
+        all_cols = list(dict.fromkeys([*df_existing.columns.tolist(), *df_new.columns.tolist()]))
+        df_existing = df_existing.reindex(columns=all_cols)
+        df_new = df_new.reindex(columns=all_cols)
+
+        if set(key_cols).issubset(df_existing.columns) and set(key_cols).issubset(df_new.columns):
+            keep_mask = pd.Series(True, index=df_existing.index)
+            for key in key_cols:
+                keep_mask &= df_existing[key].astype(str) != str(df_new.iloc[0][key])
+            df_existing = df_existing.loc[keep_mask]
+
+        df_out = pd.concat([df_existing, df_new], ignore_index=True)
+    else:
+        df_out = df_new
+
+    df_out.to_csv(csv_file, index=False)
+
+
+def _save_dashboard_fallback(out_file: Path, title: str, metrics: dict, error: Exception):
+    """Write a minimal PNG summary when the full dashboard cannot be rendered."""
+    fig, ax = plt.subplots(figsize=(12, 8))
+    ax.axis('off')
+
+    preferred_keys = [
+        'mouse', 'date', 'genotype',
+        'pr_overall', 'pr_move', 'pr_rest',
+        'decoding_speed_r2', 'decoding_motif_bal_acc', 'decoding_motif_acc',
+        'decoding_pos_x_r2', 'decoding_pos_y_r2', 'decoding_heading_r2',
+    ]
+    metric_lines = []
+    for key in preferred_keys:
+        if key in metrics:
+            metric_lines.append(f"{key}: {_format_dashboard_value(metrics[key])}")
+
+    if len(metric_lines) < 12:
+        for key in sorted(metrics):
+            if key in preferred_keys:
+                continue
+            metric_lines.append(f"{key}: {_format_dashboard_value(metrics[key])}")
+            if len(metric_lines) >= 12:
+                break
+
+    body = "\n".join(metric_lines) if metric_lines else "No tier4 metrics were available to summarize."
+    ax.set_title(title, fontsize=16, fontweight='bold', pad=20)
+    ax.text(
+        0.03, 0.94,
+        f"Full dashboard rendering failed and a fallback summary was saved instead.\n"
+        f"Reason: {error}\n\n{body}",
+        transform=ax.transAxes,
+        va='top',
+        ha='left',
+        family='monospace',
+        fontsize=11,
+    )
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
 def _compute_kinematic_metrics(velocity, velocity_times):
     """Calculates openfield locomotion metrics."""
     if len(velocity) == 0:
@@ -284,7 +366,8 @@ def _compute_vame_metrics(paths):
         
     try:
         vame_loader = VAMEDataLoader(paths.base_path)
-        vame_data = vame_loader.load(paths.vame_dir, n_clusters=15)
+        vame_data = vame_loader.load(paths.vame_dir, n_clusters=15,
+                                     date_str=getattr(paths, 'date_yyyymmdd', None))
         if vame_data is None or 'labels' not in vame_data:
             return {}, None
             
@@ -841,7 +924,7 @@ def _visualize_openfield_dashboard(paths: DataPaths, data_pack: dict, metrics: d
         
     plt.tight_layout()
     
-    out_dir = paths.base_path / "post_analysis"
+    out_dir = _session_post_analysis_root(paths)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_openfield_dashboard.png"
     fig.savefig(out_file, dpi=300, bbox_inches='tight')
@@ -942,7 +1025,8 @@ def extract_openfield_metrics(paths: DataPaths):
     _visualize_openfield_dashboard(paths, data_pack, metrics)
         
     # Finalize & Save in Long Format
-    csv_file = paths.base_path / "openfield_summary_metrics.csv"
+    csv_file = _session_post_analysis_root(paths) / "openfield_summary_metrics.csv"
+    csv_file.parent.mkdir(parents=True, exist_ok=True)
     file_exists = csv_file.exists()
     try:
         rows = []
@@ -1351,18 +1435,13 @@ def analyze_of_tier1_behavior(paths: DataPaths):
     ax10.text(0.50, 0.5, col3, fontsize=10, va='center', ha='left', family='monospace')
     ax10.text(0.75, 0.5, col4, fontsize=10, va='center', ha='left', family='monospace')
     
-    out_dir = paths.base_path / "post_analysis" / "tier1_behavior"
+    out_dir = _session_post_analysis_root(paths) / "tier1_behavior"
     out_dir.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_dir / f"{paths.mouse_id}_{paths.date_str}_tier1_dashboard.png", dpi=300)
     plt.close(fig)
     
-    df = pd.DataFrame([metrics])
     csv_file = out_dir / "tier1_behavior_summary.csv"
-    
-    import os
-    mode = 'a' if csv_file.exists() else 'w'
-    header = not csv_file.exists()
-    df.to_csv(csv_file, mode=mode, header=header, index=False)
+    _upsert_summary_row(csv_file, metrics)
     logger.info(f"Tier 1 completed. Saved to {csv_file}")
 
 def _simple_peth(spike_times, event_times, pre=1.0, post=1.0, bin_size=0.1):
@@ -1989,17 +2068,13 @@ def analyze_of_tier2_single_unit(paths: DataPaths):
                   transform=ax12.transAxes, family='monospace',
                   bbox=dict(boxstyle='round', fc='white', alpha=0.7))
     
-    out_dir = paths.base_path / "post_analysis" / "tier2_single_unit"
+    out_dir = _session_post_analysis_root(paths) / "tier2_single_unit"
     out_dir.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_dir / f"{paths.mouse_id}_{paths.date_str}_tier2_dashboard.png", dpi=300)
     plt.close(fig)
     
-    df = pd.DataFrame([metrics])
     csv_file = out_dir / "tier2_unit_summary.csv"
-    import os
-    mode = 'a' if csv_file.exists() else 'w'
-    header = not csv_file.exists()
-    df.to_csv(csv_file, mode=mode, header=header, index=False)
+    _upsert_summary_row(csv_file, metrics)
     logger.info(f"Tier 2 completed. Saved to {csv_file}")
 
 def _compute_comodulogram(trace, fs, phase_bands, amp_bands):
@@ -2609,17 +2684,14 @@ def analyze_of_tier3_lfp(paths: DataPaths):
     ax12.text(0.05, 0.95, col1, fontsize=9, va='top', ha='left', family='monospace',
               transform=ax12.transAxes)
     
-    out_dir = paths.base_path / "post_analysis" / "tier3_lfp"
+    out_dir = _session_post_analysis_root(paths) / "tier3_lfp"
     out_dir.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_dir / f"{paths.mouse_id}_{paths.date_str}_tier3_dashboard.png", dpi=300)
     plt.close(fig)
     
     df = pd.DataFrame([metrics])
     csv_file = out_dir / "tier3_lfp_summary.csv"
-    import os
-    mode = 'a' if csv_file.exists() else 'w'
-    header = not csv_file.exists()
-    df.to_csv(csv_file, mode=mode, header=header, index=False)
+    _upsert_summary_row(csv_file, metrics)
     logger.info(f"Tier 3 completed. Saved to {csv_file}")
 
 
@@ -2737,7 +2809,11 @@ def _decode_regression_null(X, y, n_splits=5, gap_frames=0, n_shuffles=200, rng=
 
 def _decode_classification_blocked(X, y, n_splits=5, gap_frames=0):
     """Blocked-CV classification decode with balanced accuracy/macro-F1 and OOF preds."""
+    import warnings
+    from sklearn.exceptions import ConvergenceWarning
     from sklearn.metrics import balanced_accuracy_score, f1_score
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
     from sklearn.svm import LinearSVC
 
     y = np.asarray(y).flatten()
@@ -2787,8 +2863,21 @@ def _decode_classification_blocked(X, y, n_splits=5, gap_frames=0):
         y_te = yv[te_idx]
         if len(np.unique(y_tr)) < 2 or len(np.unique(y_te)) < 2:
             continue
-        clf = LinearSVC(class_weight='balanced', max_iter=5000)
-        clf.fit(Xv[tr_idx], y_tr)
+        clf = make_pipeline(
+            StandardScaler(),
+            LinearSVC(class_weight='balanced', C=0.3, tol=1e-3, max_iter=20000),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ConvergenceWarning)
+            clf.fit(Xv[tr_idx], y_tr)
+
+        if any(issubclass(w.category, ConvergenceWarning) for w in caught):
+            clf = make_pipeline(
+                StandardScaler(),
+                LinearSVC(class_weight='balanced', C=0.3, tol=1e-3, max_iter=40000),
+            )
+            clf.fit(Xv[tr_idx], y_tr)
+
         pred = clf.predict(Xv[te_idx])
         oof_pred[te_idx] = pred.astype(float)
         bal_scores.append(balanced_accuracy_score(y_te, pred))
@@ -2853,11 +2942,28 @@ def analyze_of_tier4_population(paths: DataPaths):
     import os
     fast_mode = os.environ.get('TIER4_FAST_MODE', '1') != '0'
 
-    cv_folds = 3 if fast_mode else 5
-    null_cv_folds = 2 if fast_mode else 3
-    cv_gap_frames = 30
-    n_null_shuffles_main = 30 if fast_mode else 200
-    n_null_shuffles_lag = 8 if fast_mode else 80
+    if fast_mode:
+        cv_folds = 3
+        null_cv_folds = 2
+        cv_gap_frames = 30
+        n_null_shuffles_main = 24
+        n_null_shuffles_lag = 0
+        decode_stride = 7
+        lag_frames = [-10, 0, 10]
+        nmf_max_iter = 120
+        decode_dim_cap = 6
+        run_tsne = False
+    else:
+        cv_folds = 5
+        null_cv_folds = 3
+        cv_gap_frames = 30
+        n_null_shuffles_main = 200
+        n_null_shuffles_lag = 80
+        decode_stride = 5
+        lag_frames = [-15, -10, -5, 0, 5, 10, 15]
+        nmf_max_iter = 200
+        decode_dim_cap = 8
+        run_tsne = True
     rng = np.random.default_rng(42)
     metrics['decoding_fast_mode'] = int(fast_mode)
     metrics['decoding_cv_folds'] = cv_folds
@@ -2865,6 +2971,8 @@ def analyze_of_tier4_population(paths: DataPaths):
     metrics['decoding_cv_gap_frames'] = cv_gap_frames
     metrics['decoding_null_shuffles_main'] = n_null_shuffles_main
     metrics['decoding_null_shuffles_lag'] = n_null_shuffles_lag
+    metrics['decoding_stride'] = decode_stride
+    metrics['decoding_lag_count'] = len(lag_frames)
     
     try:
         spike_loader = SpikeDataLoader(paths.base_path)
@@ -2935,19 +3043,24 @@ def analyze_of_tier4_population(paths: DataPaths):
                 dp['labels'] = labels
 
                 # Use low-dimensional features for decoding to reduce runtime.
-                n_decode_dims = min(8, pca_proj.shape[1])
+                n_decode_dims = min(decode_dim_cap, pca_proj.shape[1])
                 decode_mat = pca_proj[:, :n_decode_dims]
                 metrics['decoding_feature_dims'] = int(n_decode_dims)
                 
-                try:
-                    from sklearn.manifold import TSNE
-                    idx_sub = np.arange(0, len(pop_mat_z), 5) # subside memory
-                    dp['umap_proj'] = TSNE(n_components=2, perplexity=30).fit_transform(pop_mat_z[idx_sub])
+                idx_sub = np.arange(0, len(pop_mat_z), decode_stride)
+                if run_tsne:
+                    try:
+                        from sklearn.manifold import TSNE
+                        dp['umap_proj'] = TSNE(n_components=2, perplexity=30).fit_transform(pop_mat_z[idx_sub])
+                        dp['umap_labels'] = labels[idx_sub]
+                    except:
+                        # Fallback to TSNE or just copy PCA
+                        dp['umap_proj'] = pca_proj[idx_sub, :2]
+                        dp['umap_labels'] = labels[idx_sub]
+                else:
+                    # Ultra-fast mode: skip t-SNE and reuse PCA projection.
+                    dp['umap_proj'] = pca_proj[idx_sub, :2]
                     dp['umap_labels'] = labels[idx_sub]
-                except:
-                    # Fallback to TSNE or just copy PCA
-                    dp['umap_proj'] = pca_proj[0:len(pop_mat_z):5, :2]
-                    dp['umap_labels'] = labels[0:len(pop_mat_z):5]
                 
                 # 4B. Dimensionality (Participation Ratio)
                 def calc_pr(mat):
@@ -2970,7 +3083,7 @@ def analyze_of_tier4_population(paths: DataPaths):
                 # 4D/E. NMF Ensembles & Rastermap
                 # NMF needs non-negative
                 pop_mat_nn = pop_mat.copy()
-                nmf = NMF(n_components=min(5, pop_mat.shape[1]), init='nndsvda', max_iter=200)
+                nmf = NMF(n_components=min(5, pop_mat.shape[1]), init='nndsvda', max_iter=nmf_max_iter)
                 W = nmf.fit_transform(pop_mat_nn) # Temporal activations
                 H = nmf.components_ # Spatial weights
                 dp['W'] = W
@@ -2986,7 +3099,7 @@ def analyze_of_tier4_population(paths: DataPaths):
                 dp['corr_mat'] = corr_mat
                 
                 # 4C. Decoding Speed (Continuous)
-                sub_idx = np.arange(0, len(pop_mat_z), 5)
+                sub_idx = np.arange(0, len(pop_mat_z), decode_stride)
                 X = decode_mat[sub_idx]
                 y_spd = velocity[sub_idx]
                 speed_res = _decode_regression_blocked(
@@ -3013,7 +3126,7 @@ def analyze_of_tier4_population(paths: DataPaths):
                 dp['speed_decode_pred'] = speed_res['oof_pred']
                 
                 # Temporal Decoding Speed
-                lags = [-15, -10, -5, 0, 5, 10, 15] # frames
+                lags = lag_frames # frames
                 r2_lags = []
                 r2_lags_null = []
                 r2_lags_p = []
@@ -3027,8 +3140,8 @@ def analyze_of_tier4_population(paths: DataPaths):
                     else:
                         y_sh = velocity
                         X_sh = decode_mat
-                    X_sh_sub = X_sh[::5]
-                    y_sh_sub = y_sh[::5]
+                    X_sh_sub = X_sh[::decode_stride]
+                    y_sh_sub = y_sh[::decode_stride]
                     if len(X_sh_sub) > 50:
                         lag_res = _decode_regression_blocked(
                             X_sh_sub, y_sh_sub, n_splits=cv_folds, gap_frames=cv_gap_frames
@@ -3167,223 +3280,224 @@ def analyze_of_tier4_population(paths: DataPaths):
     except Exception as e:
         logger.error(f"Tier 4 failed: {e}", exc_info=True)
         
-    fig = plt.figure(figsize=(24, 24))
-    fig.suptitle(f"Tier 4: Population-Level Dimensionality & Decoding | {paths.mouse_id}", fontsize=22, fontweight='bold', y=0.98)
-    gs = GridSpec(4, 4, figure=fig, hspace=0.38, wspace=0.32)
-    
-    # 1. Rastermap (Sorted)
-    ax1 = fig.add_subplot(gs[0, 0])
-    if 'sorted_pop' in dp:
-        snip = min(3000, len(dp['sorted_pop']))
-        im = ax1.imshow(dp['sorted_pop'][:snip].T, aspect='auto', cmap='magma', vmin=-1, vmax=3, interpolation='nearest')
-        for b in dp['neuron_group_bounds'][:-1]:
-            ax1.axhline(b, color='w', lw=1, linestyle='--')
-        ax1.set_title("NMF-Sorted Neural Raster (50s)")
-        ax1.set_xlabel("Time (frames)")
-        ax1.set_ylabel("Neuron #")
-        fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
-        
-    # 2. Ensemble Co-Activation
-    ax2 = fig.add_subplot(gs[0, 1])
-    if 'corr_mat' in dp:
-        im2 = ax2.imshow(dp['corr_mat'], aspect='auto', cmap='coolwarm', vmin=-0.5, vmax=1)
-        for b in dp['neuron_group_bounds'][:-1]:
-            ax2.axhline(b, color='k', lw=1, linestyle='--')
-            ax2.axvline(b, color='k', lw=1, linestyle='--')
-        ax2.set_title("Unit-to-Unit Correlation")
-        fig.colorbar(im2, ax=ax2, fraction=0.046, pad=0.04)
-        
-    # 3. Participation Ratio
-    ax3 = fig.add_subplot(gs[0, 2])
-    if 'pr_move' in dp:
-        ax3.bar(['Move', 'Rest'], [dp['pr_move'], dp['pr_rest']], color=['seagreen', 'gray'], alpha=0.8)
-        ax3.set_ylabel("Participation Ratio (Effective Dims)")
-        ax3.set_title("Neural Dimensionality")
-        
-    # 4. NMF Temporal Activations
-    ax4 = fig.add_subplot(gs[0, 3])
-    if 'W' in dp:
-        snip = min(3000, len(dp['W']))
-        W_z = (dp['W'][:snip] - np.mean(dp['W'][:snip], axis=0)) / (np.std(dp['W'][:snip], axis=0)+1e-8)
-        time_x = np.arange(snip) / 60.0 # Approx secs
-        for i in range(W_z.shape[1]):
-            ax4.plot(time_x, W_z[:, i] + i*5, alpha=0.8, lw=1.5, label=f'Ens {i+1}')
-        ax4.set_xlabel("Time (s)")
-        ax4.set_title("Ensemble Temporal Activations")
-        
-    # 5. PCA Color Speed
-    ax5 = fig.add_subplot(gs[1, 0])
-    if 'pca_proj' in dp:
-        sub = np.arange(0, len(dp['pca_proj']), 5)
-        sc = ax5.scatter(dp['pca_proj'][sub, 0], dp['pca_proj'][sub, 1], c=dp['velocity'][sub], cmap='inferno', s=5, alpha=0.5)
-        ax5.set_xlabel("PC 1")
-        ax5.set_ylabel("PC 2")
-        ax5.set_title("State Space (Color: Speed)")
-        fig.colorbar(sc, ax=ax5, label='Speed')
-        
-    # 6. PCA Color Motif
-    ax6 = fig.add_subplot(gs[1, 1])
-    if 'pca_proj' in dp:
-        sub = np.arange(0, len(dp['pca_proj']), 5)
-        sc2 = ax6.scatter(dp['pca_proj'][sub, 0], dp['pca_proj'][sub, 1], c=dp['labels'][sub], cmap='tab20', s=5, alpha=0.5)
-        ax6.set_xlabel("PC 1")
-        ax6.set_ylabel("PC 2")
-        ax6.set_title("State Space (Color: Motif)")
-        
-    # 7. Speed Decoding R2
-    ax7 = fig.add_subplot(gs[1, 2])
-    if 'decoding_speed_r2' in metrics:
-        obs = metrics.get('decoding_speed_r2', np.nan)
-        null_m = metrics.get('decoding_speed_r2_null_mean', np.nan)
-        p_val = metrics.get('decoding_speed_r2_p', np.nan)
-        vals = [obs, null_m]
-        ax7.bar(['Observed', 'Null'], vals, color=['teal', 'gray'], alpha=0.8)
-        ylim_top = np.nanmax(np.array(vals, dtype=float))
-        ylim_top = 0.5 if not np.isfinite(ylim_top) else max(0.5, ylim_top * 1.25)
-        ax7.set_ylim([min(0.0, np.nanmin(np.array(vals, dtype=float)) - 0.05), ylim_top])
-        ax7.set_ylabel("Test R2 Score")
-        ax7.set_title(f"Continuous Decoding (Blocked CV)\np={p_val:.3g}" if np.isfinite(p_val) else "Continuous Decoding (Blocked CV)")
-        
-    # 8. Temporal Lag Speed Decoding
-    ax8 = fig.add_subplot(gs[1, 3])
-    if 'r2_lags' in dp:
-        ax8.plot(dp['lags'], dp['r2_lags'], 'o-', color='crimson', lw=2)
-        if 'r2_lags_null' in dp:
-            ax8.plot(dp['lags'], dp['r2_lags_null'], 'o--', color='gray', lw=1.5, label='Null mean')
-        ax8.axvline(0, color='k', linestyle='--')
-        ax8.set_xlabel("Neural Lag vs Kinematics (s)")
-        ax8.set_ylabel("Test R2")
-        ax8.set_title("Temporal Predictive Decoding")
-        if 'r2_lags_null' in dp:
-            ax8.legend(fontsize=8)
-        
-    # 9. t-SNE Color Motif
-    ax9 = fig.add_subplot(gs[2, 0])
-    if 'umap_proj' in dp:
-        sc3 = ax9.scatter(dp['umap_proj'][:, 0], dp['umap_proj'][:, 1], c=dp['umap_labels'], cmap='tab20', s=5, alpha=0.5)
-        ax9.set_xlabel("t-SNE 1")
-        ax9.set_ylabel("t-SNE 2")
-        ax9.set_title("Non-Linear Manifold (Color: Motif)")
-        
-    # 10. SVM Confusion Matrix
-    ax10 = fig.add_subplot(gs[2, 1])
-    if 'cm' in dp:
-        sns.heatmap(dp['cm'], annot=False, cmap='Blues', ax=ax10, xticklabels=dp['cm_states'], yticklabels=dp['cm_states'])
-        ax10.set_xlabel("Predicted")
-        ax10.set_ylabel("True")
-        ax10.set_title("Motif Decoding Confusion")
-        
-    # 11. Decoding Motif Acc
-    ax11 = fig.add_subplot(gs[2, 2])
-    if 'decoding_motif_acc' in metrics:
-        obs = metrics.get('decoding_motif_acc', np.nan)
-        null_m = metrics.get('decoding_motif_null_bal_acc_mean', np.nan)
-        p_val = metrics.get('decoding_motif_p', np.nan)
-        ax11.bar(['Observed', 'Null'], [obs, null_m], color=['indigo', 'gray'], alpha=0.8)
-        ax11.set_ylim([0, 1.0])
-        ax11.set_ylabel("Balanced Accuracy")
-        ax11.set_title(f"Discrete Motif Decoding\np={p_val:.3g}" if np.isfinite(p_val) else "Discrete Motif Decoding")
-        
-    # 12. Summary Text
-    ax12 = fig.add_subplot(gs[2, 3])
-    ax12.axis('off')
-    col1 = (
-        f"--- Population Metrics ---\n"
-        f"PR (All / Move / Rest): "
-        f"{metrics.get('pr_overall', 0):.1f} / {metrics.get('pr_move', 0):.1f} / {metrics.get('pr_rest', 0):.1f}\n"
-        f"PR (Repetitive / Exploratory): "
-        f"{metrics.get('pr_repetitive', 0):.1f} / {metrics.get('pr_exploratory', 0):.1f}\n"
-        f"\n--- Decode Config ---\n"
-        f"Blocked CV folds/gap: {int(metrics.get('decoding_cv_folds', 0))}/{int(metrics.get('decoding_cv_gap_frames', 0))} frames\n"
-        f"Null shuffles: {int(metrics.get('decoding_null_shuffles', 0))}\n"
-        f"\n--- Decoding R² ---\n"
-        f"Speed: {metrics.get('decoding_speed_r2', 0):.3f} (null {metrics.get('decoding_speed_r2_null_mean', 0):.3f}, p={metrics.get('decoding_speed_r2_p', np.nan):.3g})\n"
-        f"Pos X:  {metrics.get('decoding_pos_x_r2', 0):.3f} (p={metrics.get('decoding_pos_x_r2_p', np.nan):.3g})\n"
-        f"Pos Y:  {metrics.get('decoding_pos_y_r2', 0):.3f} (p={metrics.get('decoding_pos_y_r2_p', np.nan):.3g})\n"
-        f"Heading:{metrics.get('decoding_heading_r2', 0):.3f} (p={metrics.get('decoding_heading_r2_p', np.nan):.3g})\n"
-        f"Motif BA: {metrics.get('decoding_motif_bal_acc', 0):.3f} (null {metrics.get('decoding_motif_null_bal_acc_mean', 0):.3f}, p={metrics.get('decoding_motif_p', np.nan):.3g})\n"
-    )
-    ax12.text(0.05, 0.95, col1, fontsize=10, va='top', ha='left', family='monospace',
-              transform=ax12.transAxes)
-
-    # 13. Dimensionality per VAME Motif
-    ax13 = fig.add_subplot(gs[3, 0])
-    if 'pr_per_state' in dp and dp['pr_per_state']:
-        states_sorted = sorted(dp['pr_per_state'].keys())
-        pr_vals_s = [dp['pr_per_state'][s] for s in states_sorted]
-        bar_colors = ['#E74C3C' if s in [int(k) for k in []] else '#3498DB'
-                       for s in states_sorted]
-        ax13.bar(range(len(states_sorted)), pr_vals_s, color='steelblue', alpha=0.8)
-        ax13.axhline(dp.get('pr_rep', np.nan), color='tomato', linestyle='--', lw=1.5, label='PR Repetitive')
-        ax13.axhline(dp.get('pr_exp', np.nan), color='seagreen', linestyle='--', lw=1.5, label='PR Exploratory')
-        ax13.set_xticks(range(len(states_sorted)))
-        ax13.set_xticklabels(states_sorted, fontsize=7, rotation=45)
-        ax13.set_xlabel("VAME Motif State")
-        ax13.set_ylabel("Participation Ratio")
-        ax13.set_title("Neural Dimensionality per Motif (4B)")
-        ax13.legend(fontsize=8)
-
-    # 14. Position Decoding Scatter
-    ax14 = fig.add_subplot(gs[3, 1])
-    if 'pos_decode_true_x' in dp and 'pos_decode_pred_x' in dp:
-        sc_pos = ax14.scatter(dp['pos_decode_true_x'], dp['pos_decode_pred_x'],
-                              s=5, alpha=0.4, c='dodgerblue')
-        lim = [min(np.nanmin(dp['pos_decode_true_x']), np.nanmin(dp['pos_decode_pred_x'])),
-               max(np.nanmax(dp['pos_decode_true_x']), np.nanmax(dp['pos_decode_pred_x']))]
-        ax14.plot(lim, lim, 'k--', lw=1)
-        ax14.set_xlabel("True X (px)")
-        ax14.set_ylabel("Decoded X (px)")
-        ax14.set_title(
-            f"Position Decoding X\nR²={metrics.get('decoding_pos_x_r2', 0):.3f}, p={metrics.get('decoding_pos_x_r2_p', np.nan):.3g}"
-        )
-    else:
-        ax14.axis('off')
-        ax14.text(0.5, 0.5, "Position data\nnot available", ha='center', va='center',
-                  transform=ax14.transAxes)
-        ax14.set_title("Position Decoding X (4C)")
-
-    # 15. Heading Decoding Scatter
-    ax15 = fig.add_subplot(gs[3, 2])
-    if 'heading_decode_true' in dp and 'heading_decode_pred' in dp:
-        ax15.scatter(dp['heading_decode_true'], dp['heading_decode_pred'],
-                     s=5, alpha=0.4, c='darkorange')
-        ax15.plot([-np.pi, np.pi], [-np.pi, np.pi], 'k--', lw=1)
-        ax15.set_xlabel("True Heading (rad)")
-        ax15.set_ylabel("Decoded Heading (rad)")
-        ax15.set_title(
-            f"Heading Decoding\nR²={metrics.get('decoding_heading_r2', 0):.3f}, p={metrics.get('decoding_heading_r2_p', np.nan):.3g}"
-        )
-    else:
-        ax15.axis('off')
-        ax15.text(0.5, 0.5, "Heading data\nnot available", ha='center', va='center',
-                  transform=ax15.transAxes)
-        ax15.set_title("Heading Decoding (4C)")
-
-    # 16. Decoding Summary Bar (Speed / X / Y / Heading / Motif)
-    ax16 = fig.add_subplot(gs[3, 3])
-    dec_keys = ['decoding_speed_r2', 'decoding_pos_x_r2', 'decoding_pos_y_r2',
-                'decoding_heading_r2']
-    dec_labels = ['Speed', 'Pos X', 'Pos Y', 'Heading']
-    dec_vals = [metrics.get(k, 0) or 0 for k in dec_keys]
-    dec_colors = ['teal', 'dodgerblue', 'steelblue', 'darkorange']
-    ax16.barh(range(len(dec_labels)), dec_vals, color=dec_colors, alpha=0.8)
-    ax16.set_yticks(range(len(dec_labels)))
-    ax16.set_yticklabels(dec_labels)
-    ax16.set_xlabel("R² Score")
-    ax16.set_xlim(0, max(1.0, max(dec_vals) * 1.2))
-    ax16.set_title("All Continuous Decoding R²")
-    
-    out_dir = paths.base_path / "post_analysis" / "tier4_population"
+    out_dir = _session_post_analysis_root(paths) / "tier4_population"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_dir / f"{paths.mouse_id}_{paths.date_str}_tier4_dashboard.png", dpi=300)
-    plt.close(fig)
+    out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_tier4_dashboard.png"
+
+    fig = None
+    try:
+        fig = plt.figure(figsize=(24, 24))
+        fig.suptitle(f"Tier 4: Population-Level Dimensionality & Decoding | {paths.mouse_id}", fontsize=22, fontweight='bold', y=0.98)
+        gs = GridSpec(4, 4, figure=fig, hspace=0.38, wspace=0.32)
+
+        # 1. Rastermap (Sorted)
+        ax1 = fig.add_subplot(gs[0, 0])
+        if 'sorted_pop' in dp:
+            snip = min(3000, len(dp['sorted_pop']))
+            im = ax1.imshow(dp['sorted_pop'][:snip].T, aspect='auto', cmap='magma', vmin=-1, vmax=3, interpolation='nearest')
+            for b in dp['neuron_group_bounds'][:-1]:
+                ax1.axhline(b, color='w', lw=1, linestyle='--')
+            ax1.set_title("NMF-Sorted Neural Raster (50s)")
+            ax1.set_xlabel("Time (frames)")
+            ax1.set_ylabel("Neuron #")
+            fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
+
+        # 2. Ensemble Co-Activation
+        ax2 = fig.add_subplot(gs[0, 1])
+        if 'corr_mat' in dp:
+            im2 = ax2.imshow(dp['corr_mat'], aspect='auto', cmap='coolwarm', vmin=-0.5, vmax=1)
+            for b in dp['neuron_group_bounds'][:-1]:
+                ax2.axhline(b, color='k', lw=1, linestyle='--')
+                ax2.axvline(b, color='k', lw=1, linestyle='--')
+            ax2.set_title("Unit-to-Unit Correlation")
+            fig.colorbar(im2, ax=ax2, fraction=0.046, pad=0.04)
+
+        # 3. Participation Ratio
+        ax3 = fig.add_subplot(gs[0, 2])
+        if 'pr_move' in dp:
+            ax3.bar(['Move', 'Rest'], [dp['pr_move'], dp['pr_rest']], color=['seagreen', 'gray'], alpha=0.8)
+            ax3.set_ylabel("Participation Ratio (Effective Dims)")
+            ax3.set_title("Neural Dimensionality")
+
+        # 4. NMF Temporal Activations
+        ax4 = fig.add_subplot(gs[0, 3])
+        if 'W' in dp:
+            snip = min(3000, len(dp['W']))
+            W_z = (dp['W'][:snip] - np.mean(dp['W'][:snip], axis=0)) / (np.std(dp['W'][:snip], axis=0) + 1e-8)
+            time_x = np.arange(snip) / 60.0
+            for i in range(W_z.shape[1]):
+                ax4.plot(time_x, W_z[:, i] + i * 5, alpha=0.8, lw=1.5, label=f'Ens {i+1}')
+            ax4.set_xlabel("Time (s)")
+            ax4.set_title("Ensemble Temporal Activations")
+
+        # 5. PCA Color Speed
+        ax5 = fig.add_subplot(gs[1, 0])
+        if 'pca_proj' in dp:
+            sub = np.arange(0, len(dp['pca_proj']), 5)
+            sc = ax5.scatter(dp['pca_proj'][sub, 0], dp['pca_proj'][sub, 1], c=dp['velocity'][sub], cmap='inferno', s=5, alpha=0.5)
+            ax5.set_xlabel("PC 1")
+            ax5.set_ylabel("PC 2")
+            ax5.set_title("State Space (Color: Speed)")
+            fig.colorbar(sc, ax=ax5, label='Speed')
+
+        # 6. PCA Color Motif
+        ax6 = fig.add_subplot(gs[1, 1])
+        if 'pca_proj' in dp:
+            sub = np.arange(0, len(dp['pca_proj']), 5)
+            ax6.scatter(dp['pca_proj'][sub, 0], dp['pca_proj'][sub, 1], c=dp['labels'][sub], cmap='tab20', s=5, alpha=0.5)
+            ax6.set_xlabel("PC 1")
+            ax6.set_ylabel("PC 2")
+            ax6.set_title("State Space (Color: Motif)")
+
+        # 7. Speed Decoding R2
+        ax7 = fig.add_subplot(gs[1, 2])
+        if 'decoding_speed_r2' in metrics:
+            obs = metrics.get('decoding_speed_r2', np.nan)
+            null_m = metrics.get('decoding_speed_r2_null_mean', np.nan)
+            p_val = metrics.get('decoding_speed_r2_p', np.nan)
+            vals = [obs, null_m]
+            ax7.bar(['Observed', 'Null'], vals, color=['teal', 'gray'], alpha=0.8)
+            ylim_top = np.nanmax(np.array(vals, dtype=float))
+            ylim_top = 0.5 if not np.isfinite(ylim_top) else max(0.5, ylim_top * 1.25)
+            ax7.set_ylim([min(0.0, np.nanmin(np.array(vals, dtype=float)) - 0.05), ylim_top])
+            ax7.set_ylabel("Test R2 Score")
+            ax7.set_title(f"Continuous Decoding (Blocked CV)\np={p_val:.3g}" if np.isfinite(p_val) else "Continuous Decoding (Blocked CV)")
+
+        # 8. Temporal Lag Speed Decoding
+        ax8 = fig.add_subplot(gs[1, 3])
+        if 'r2_lags' in dp:
+            ax8.plot(dp['lags'], dp['r2_lags'], 'o-', color='crimson', lw=2)
+            if 'r2_lags_null' in dp:
+                ax8.plot(dp['lags'], dp['r2_lags_null'], 'o--', color='gray', lw=1.5, label='Null mean')
+            ax8.axvline(0, color='k', linestyle='--')
+            ax8.set_xlabel("Neural Lag vs Kinematics (s)")
+            ax8.set_ylabel("Test R2")
+            ax8.set_title("Temporal Predictive Decoding")
+            if 'r2_lags_null' in dp:
+                ax8.legend(fontsize=8)
+
+        # 9. t-SNE Color Motif
+        ax9 = fig.add_subplot(gs[2, 0])
+        if 'umap_proj' in dp:
+            ax9.scatter(dp['umap_proj'][:, 0], dp['umap_proj'][:, 1], c=dp['umap_labels'], cmap='tab20', s=5, alpha=0.5)
+            ax9.set_xlabel("t-SNE 1")
+            ax9.set_ylabel("t-SNE 2")
+            ax9.set_title("Non-Linear Manifold (Color: Motif)")
+
+        # 10. SVM Confusion Matrix
+        ax10 = fig.add_subplot(gs[2, 1])
+        if 'cm' in dp:
+            sns.heatmap(dp['cm'], annot=False, cmap='Blues', ax=ax10, xticklabels=dp['cm_states'], yticklabels=dp['cm_states'])
+            ax10.set_xlabel("Predicted")
+            ax10.set_ylabel("True")
+            ax10.set_title("Motif Decoding Confusion")
+
+        # 11. Decoding Motif Acc
+        ax11 = fig.add_subplot(gs[2, 2])
+        if 'decoding_motif_acc' in metrics:
+            obs = metrics.get('decoding_motif_acc', np.nan)
+            null_m = metrics.get('decoding_motif_null_bal_acc_mean', np.nan)
+            p_val = metrics.get('decoding_motif_p', np.nan)
+            ax11.bar(['Observed', 'Null'], [obs, null_m], color=['indigo', 'gray'], alpha=0.8)
+            ax11.set_ylim([0, 1.0])
+            ax11.set_ylabel("Balanced Accuracy")
+            ax11.set_title(f"Discrete Motif Decoding\np={p_val:.3g}" if np.isfinite(p_val) else "Discrete Motif Decoding")
+
+        # 12. Summary Text
+        ax12 = fig.add_subplot(gs[2, 3])
+        ax12.axis('off')
+        col1 = (
+            f"--- Population Metrics ---\n"
+            f"PR (All / Move / Rest): "
+            f"{metrics.get('pr_overall', 0):.1f} / {metrics.get('pr_move', 0):.1f} / {metrics.get('pr_rest', 0):.1f}\n"
+            f"PR (Repetitive / Exploratory): "
+            f"{metrics.get('pr_repetitive', 0):.1f} / {metrics.get('pr_exploratory', 0):.1f}\n"
+            f"\n--- Decode Config ---\n"
+            f"Blocked CV folds/gap: {int(metrics.get('decoding_cv_folds', 0))}/{int(metrics.get('decoding_cv_gap_frames', 0))} frames\n"
+            f"Null shuffles: {int(metrics.get('decoding_null_shuffles_main', 0))}\n"
+            f"\n--- Decoding R² ---\n"
+            f"Speed: {metrics.get('decoding_speed_r2', 0):.3f} (null {metrics.get('decoding_speed_r2_null_mean', 0):.3f}, p={metrics.get('decoding_speed_r2_p', np.nan):.3g})\n"
+            f"Pos X:  {metrics.get('decoding_pos_x_r2', 0):.3f} (p={metrics.get('decoding_pos_x_r2_p', np.nan):.3g})\n"
+            f"Pos Y:  {metrics.get('decoding_pos_y_r2', 0):.3f} (p={metrics.get('decoding_pos_y_r2_p', np.nan):.3g})\n"
+            f"Heading:{metrics.get('decoding_heading_r2', 0):.3f} (p={metrics.get('decoding_heading_r2_p', np.nan):.3g})\n"
+            f"Motif BA: {metrics.get('decoding_motif_bal_acc', 0):.3f} (null {metrics.get('decoding_motif_null_bal_acc_mean', 0):.3f}, p={metrics.get('decoding_motif_p', np.nan):.3g})\n"
+        )
+        ax12.text(0.05, 0.95, col1, fontsize=10, va='top', ha='left', family='monospace', transform=ax12.transAxes)
+
+        # 13. Dimensionality per VAME Motif
+        ax13 = fig.add_subplot(gs[3, 0])
+        if 'pr_per_state' in dp and dp['pr_per_state']:
+            states_sorted = sorted(dp['pr_per_state'].keys())
+            pr_vals_s = [dp['pr_per_state'][s] for s in states_sorted]
+            ax13.bar(range(len(states_sorted)), pr_vals_s, color='steelblue', alpha=0.8)
+            ax13.axhline(dp.get('pr_rep', np.nan), color='tomato', linestyle='--', lw=1.5, label='PR Repetitive')
+            ax13.axhline(dp.get('pr_exp', np.nan), color='seagreen', linestyle='--', lw=1.5, label='PR Exploratory')
+            ax13.set_xticks(range(len(states_sorted)))
+            ax13.set_xticklabels(states_sorted, fontsize=7, rotation=45)
+            ax13.set_xlabel("VAME Motif State")
+            ax13.set_ylabel("Participation Ratio")
+            ax13.set_title("Neural Dimensionality per Motif (4B)")
+            ax13.legend(fontsize=8)
+
+        # 14. Position Decoding Scatter
+        ax14 = fig.add_subplot(gs[3, 1])
+        if 'pos_decode_true_x' in dp and 'pos_decode_pred_x' in dp:
+            ax14.scatter(dp['pos_decode_true_x'], dp['pos_decode_pred_x'], s=5, alpha=0.4, c='dodgerblue')
+            lim = [
+                min(np.nanmin(dp['pos_decode_true_x']), np.nanmin(dp['pos_decode_pred_x'])),
+                max(np.nanmax(dp['pos_decode_true_x']), np.nanmax(dp['pos_decode_pred_x'])),
+            ]
+            ax14.plot(lim, lim, 'k--', lw=1)
+            ax14.set_xlabel("True X (px)")
+            ax14.set_ylabel("Decoded X (px)")
+            ax14.set_title(f"Position Decoding X\nR²={metrics.get('decoding_pos_x_r2', 0):.3f}, p={metrics.get('decoding_pos_x_r2_p', np.nan):.3g}")
+        else:
+            ax14.axis('off')
+            ax14.text(0.5, 0.5, "Position data\nnot available", ha='center', va='center', transform=ax14.transAxes)
+            ax14.set_title("Position Decoding X (4C)")
+
+        # 15. Heading Decoding Scatter
+        ax15 = fig.add_subplot(gs[3, 2])
+        if 'heading_decode_true' in dp and 'heading_decode_pred' in dp:
+            ax15.scatter(dp['heading_decode_true'], dp['heading_decode_pred'], s=5, alpha=0.4, c='darkorange')
+            ax15.plot([-np.pi, np.pi], [-np.pi, np.pi], 'k--', lw=1)
+            ax15.set_xlabel("True Heading (rad)")
+            ax15.set_ylabel("Decoded Heading (rad)")
+            ax15.set_title(f"Heading Decoding\nR²={metrics.get('decoding_heading_r2', 0):.3f}, p={metrics.get('decoding_heading_r2_p', np.nan):.3g}")
+        else:
+            ax15.axis('off')
+            ax15.text(0.5, 0.5, "Heading data\nnot available", ha='center', va='center', transform=ax15.transAxes)
+            ax15.set_title("Heading Decoding (4C)")
+
+        # 16. Decoding Summary Bar (Speed / X / Y / Heading / Motif)
+        ax16 = fig.add_subplot(gs[3, 3])
+        dec_keys = ['decoding_speed_r2', 'decoding_pos_x_r2', 'decoding_pos_y_r2', 'decoding_heading_r2']
+        dec_labels = ['Speed', 'Pos X', 'Pos Y', 'Heading']
+        dec_vals = [metrics.get(k, 0) or 0 for k in dec_keys]
+        dec_colors = ['teal', 'dodgerblue', 'steelblue', 'darkorange']
+        ax16.barh(range(len(dec_labels)), dec_vals, color=dec_colors, alpha=0.8)
+        ax16.set_yticks(range(len(dec_labels)))
+        ax16.set_yticklabels(dec_labels)
+        ax16.set_xlabel("R² Score")
+        finite_dec_vals = [v for v in dec_vals if np.isfinite(v)]
+        ax16.set_xlim(0, max(1.0, max(finite_dec_vals) * 1.2 if finite_dec_vals else 1.0))
+        ax16.set_title("All Continuous Decoding R²")
+
+        fig.savefig(out_file, dpi=300)
+        plt.close(fig)
+    except Exception as exc:
+        logger.error(f"Tier 4 dashboard plotting failed: {exc}", exc_info=True)
+        if fig is not None:
+            plt.close(fig)
+        _save_dashboard_fallback(
+            out_file,
+            f"Tier 4: Population-Level Dimensionality & Decoding | {paths.mouse_id}",
+            metrics,
+            exc,
+        )
     
-    df = pd.DataFrame([metrics])
     csv_file = out_dir / "tier4_population_summary.csv"
-    import os
-    mode = 'a' if csv_file.exists() else 'w'
-    header = not csv_file.exists()
-    df.to_csv(csv_file, mode=mode, header=header, index=False)
+    _upsert_summary_row(csv_file, metrics)
     logger.info(f"Tier 4 completed. Saved to {csv_file}")
 
 def analyze_of_tier5_modeling(paths: DataPaths):
@@ -3397,9 +3511,8 @@ def analyze_of_tier5_modeling(paths: DataPaths):
     from scipy.ndimage import gaussian_filter1d
     from sklearn.decomposition import PCA
     from sklearn.linear_model import RidgeCV
-    from sklearn.model_selection import train_test_split
-    from sklearn.metrics import r2_score
     from sklearn.cluster import KMeans
+    from sklearn.preprocessing import StandardScaler
     import seaborn as sns
     from data_loader import SpikeDataLoader, DLCDataLoader, PhotometryDataLoader
     from analyses_openfield import _compute_vame_metrics
@@ -3407,6 +3520,24 @@ def analyze_of_tier5_modeling(paths: DataPaths):
     logger.info("Running Tier 5: Generative & Computational Modeling...")
     metrics = {'mouse': paths.mouse_id, 'date': paths.date_str, 'genotype': paths.genotype}
     dp = {}
+
+    import os
+    fast_mode = os.environ.get('TIER5_FAST_MODE', '1') != '0'
+    if fast_mode:
+        glm_cv_folds = 3
+        glm_cv_gap_frames = 30
+        glm_null_shuffles = 32
+        glm_stride = 5
+    else:
+        glm_cv_folds = 5
+        glm_cv_gap_frames = 30
+        glm_null_shuffles = 200
+        glm_stride = 5
+    metrics['tier5_fast_mode'] = int(fast_mode)
+    metrics['glm_cv_folds'] = glm_cv_folds
+    metrics['glm_cv_gap_frames'] = glm_cv_gap_frames
+    metrics['glm_null_shuffles'] = glm_null_shuffles
+    metrics['glm_stride'] = glm_stride
     
     try:
         spike_loader = SpikeDataLoader(paths.base_path)
@@ -3463,21 +3594,48 @@ def analyze_of_tier5_modeling(paths: DataPaths):
                     
             X_glm = np.column_stack(features)
             
-            # 5A. GLM Encoding Model
+            # 5A. GLM Encoding Model (blocked CV + null baseline)
+            idx_sub = np.arange(0, len(X_glm), glm_stride)
+            X_sub_raw = X_glm[idx_sub]
+            X_sub = StandardScaler().fit_transform(X_sub_raw)
+            n_units_glm = min(50, pop_mat_z.shape[1])
+
             r2_scores = []
-            idx_sub = np.arange(0, len(X_glm), 5)
-            X_sub = X_glm[idx_sub]
-            for i in range(min(50, pop_mat_z.shape[1])):
+            for i in range(n_units_glm):
                 y_sub = pop_mat_z[idx_sub, i]
-                X_tr, X_te, y_tr, y_te = train_test_split(X_sub, y_sub, test_size=0.3, random_state=42)
-                rg = RidgeCV()
-                rg.fit(X_tr, y_tr)
-                r2_scores.append(r2_score(y_te, rg.predict(X_te)))
-            dp['glm_r2'] = r2_scores
-            metrics['glm_mean_r2'] = np.mean(r2_scores) if r2_scores else np.nan
-            
-            # Weights
-            rg_full = RidgeCV().fit(X_sub, pop_mat_z[idx_sub, :min(50, pop_mat_z.shape[1])])
+                dec_res = _decode_regression_blocked(
+                    X_sub, y_sub, n_splits=glm_cv_folds, gap_frames=glm_cv_gap_frames
+                )
+                r2_scores.append(dec_res['mean'])
+            dp['glm_r2'] = np.asarray(r2_scores, dtype=float)
+            metrics['glm_mean_r2'] = float(np.nanmean(dp['glm_r2'])) if len(dp['glm_r2']) > 0 else np.nan
+            metrics['glm_std_r2'] = float(np.nanstd(dp['glm_r2'])) if len(dp['glm_r2']) > 0 else np.nan
+
+            # Null test on population-average activity to keep runtime tractable.
+            y_pop = np.mean(pop_mat_z[idx_sub, :n_units_glm], axis=1)
+            pop_res = _decode_regression_blocked(
+                X_sub, y_pop, n_splits=glm_cv_folds, gap_frames=glm_cv_gap_frames
+            )
+            pop_null = _decode_regression_null(
+                X_sub, y_pop, n_splits=glm_cv_folds, gap_frames=glm_cv_gap_frames,
+                n_shuffles=glm_null_shuffles, rng=np.random.default_rng(42)
+            )
+            dp['glm_pop_r2_obs'] = pop_res['mean']
+            dp['glm_pop_r2_null'] = pop_null
+            metrics['glm_pop_r2_obs'] = pop_res['mean']
+            metrics['glm_pop_r2_null_mean'] = float(np.nanmean(pop_null)) if len(pop_null) > 0 else np.nan
+            metrics['glm_pop_r2_null_std'] = float(np.nanstd(pop_null)) if len(pop_null) > 0 else np.nan
+            metrics['glm_pop_r2_delta_vs_null'] = (
+                float(pop_res['mean'] - np.nanmean(pop_null))
+                if len(pop_null) > 0 and np.isfinite(pop_res['mean']) else np.nan
+            )
+            metrics['glm_pop_r2_p'] = (
+                float((1 + np.sum(pop_null >= pop_res['mean'])) / (1 + len(pop_null)))
+                if len(pop_null) > 0 and np.isfinite(pop_res['mean']) else np.nan
+            )
+
+            # Standardized-weight model for interpretable feature contributions.
+            rg_full = RidgeCV().fit(X_sub, pop_mat_z[idx_sub, :n_units_glm])
             dp['glm_weights'] = np.mean(np.abs(rg_full.coef_), axis=0)
             dp['glm_names'] = ['Speed', 'Accel', 'Dopa'] if has_da else ['Speed', 'Accel']
             
@@ -3571,99 +3729,114 @@ def analyze_of_tier5_modeling(paths: DataPaths):
         import traceback
         traceback.print_exc()
 
-    # Plotting 9-panel dashboard
-    fig = plt.figure(figsize=(20, 15))
-    fig.suptitle(f"Tier 5: Computational Modeling & Generative Dynamics | {paths.mouse_id}", fontsize=20, fontweight='bold', y=0.95)
-    gs = GridSpec(3, 3, figure=fig, hspace=0.4, wspace=0.3)
-    
-    # 1. GLM R2 Dist
-    ax1 = fig.add_subplot(gs[0, 0])
-    if 'glm_r2' in dp:
-        ax1.hist(dp['glm_r2'], bins=15, color='darkorange', alpha=0.8, edgecolor='k')
-        ax1.axvline(np.mean(dp['glm_r2']), color='r', linestyle='--', label=f"Mean: {np.mean(dp['glm_r2']):.2f}")
-        ax1.set_xlabel("GLM R2 Score")
-        ax1.set_title("Single-Unit GLM Encoding Performance")
-        ax1.legend()
-        
-    # 2. GLM Weights
-    ax2 = fig.add_subplot(gs[0, 1])
-    if 'glm_weights' in dp:
-        ax2.bar(dp['glm_names'], dp['glm_weights'], color='teal', alpha=0.8)
-        ax2.set_ylabel("Mean Abs Beta Weight")
-        ax2.set_title("GLM Feature Importance")
-        
-    # 3. Joint States (PCA plot mock)
-    ax3 = fig.add_subplot(gs[0, 2])
-    if 'hmm_trans' in dp:
-        sns.heatmap(dp['hmm_trans'], cmap='magma', annot=True, fmt=".2f", ax=ax3)
-        ax3.set_xlabel("To State")
-        ax3.set_ylabel("From State")
-        ax3.set_title("Joint HMM Transition Matrix")
-        
-    # 4. State Dwell Times
-    ax4 = fig.add_subplot(gs[1, 0])
-    if 'dwells' in dp and len(dp['dwells']) > 0:
-        ax4.hist(dp['dwells'], bins=np.linspace(0, 5, 20), color='purple', alpha=0.7)
-        ax4.set_xlabel("Dwell Time (s)")
-        ax4.set_ylabel("Count")
-        ax4.set_title("Latent State Stickiness")
-        
-    # 5. Granger DA -> PC1
-    ax5 = fig.add_subplot(gs[1, 1])
-    if 'gc_da_pc1' in dp:
-        ax5.plot(dp['gc_lags'], dp['gc_da_pc1'], color='blue', lw=2)
-        ax5.axvline(0, color='k', linestyle='--')
-        ax5.set_xlabel("Lag (s) DA vs Neural PC1")
-        ax5.set_title("Information Flow (DA -> Pop)")
-        
-    # 6. Granger PC1 -> Speed
-    ax6 = fig.add_subplot(gs[1, 2])
-    if 'gc_pc1_spd' in dp:
-        ax6.plot(dp['gc_lags'], dp['gc_pc1_spd'], color='green', lw=2)
-        ax6.axvline(0, color='k', linestyle='--')
-        ax6.set_xlabel("Lag (s) Neural PC1 vs Speed")
-        ax6.set_title("Information Flow (Pop -> Speed)")
-        
-    # 7. Attractor P-Vel
-    ax7 = fig.add_subplot(gs[2, 0])
-    if 'att_pre_vel' in dp and len(dp['att_pre_vel']) > 0:
-        sns.kdeplot(dp['att_base_vel'], fill=True, color='gray', label='Quiescence', ax=ax7)
-        sns.kdeplot(dp['att_pre_vel'], fill=True, color='red', label='Pre-Onset', ax=ax7)
-        ax7.set_xlabel("Neural Trajectory Speed")
-        ax7.set_title("Attractor Escapes (Pre-Move Velocity)")
-        ax7.legend()
-        
-    # 8. Attractor P-Var
-    ax8 = fig.add_subplot(gs[2, 1])
-    if 'att_pre_var' in dp and len(dp['att_pre_var']) > 0:
-        sns.kdeplot(dp['att_base_var'], fill=True, color='gray', label='Quiescence', ax=ax8)
-        sns.kdeplot(dp['att_pre_var'], fill=True, color='firebrick', label='Pre-Onset', ax=ax8)
-        ax8.set_xlabel("Neural State Variance")
-        ax8.set_title("Metastable Instability (Pre-Move Variance)")
-        ax8.legend()
-        
-    # 9. Summary
-    ax9 = fig.add_subplot(gs[2, 2])
-    ax9.axis('off')
-    col1 = (
-        f"--- Computational Models ---\n"
-        f"GLM Mean R2: {metrics.get('glm_mean_r2', 0):.3f}\n"
-        f"Mean Dwell Time: {metrics.get('mean_dwell_time', 0):.2f}s\n"
-        f"Pre-Move Att Vel Inc: {metrics.get('attractor_velocity_increase', 0):.3f}\n"
-    )
-    ax9.text(0.1, 0.5, col1, fontsize=12, va='center', ha='left', family='monospace')
-    
-    out_dir = paths.base_path / "post_analysis" / "tier5_modeling"
+    out_dir = _session_post_analysis_root(paths) / "tier5_modeling"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_dir / f"{paths.mouse_id}_{paths.date_str}_tier5_dashboard.png", dpi=300)
-    plt.close(fig)
-    
-    df = pd.DataFrame([metrics])
+    out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_tier5_dashboard.png"
+
+    fig = None
+    try:
+        # Plotting 9-panel dashboard
+        fig = plt.figure(figsize=(20, 15))
+        fig.suptitle(f"Tier 5: Computational Modeling & Generative Dynamics | {paths.mouse_id}", fontsize=20, fontweight='bold', y=0.95)
+        gs = GridSpec(3, 3, figure=fig, hspace=0.4, wspace=0.3)
+
+        # 1. GLM R2 Dist
+        ax1 = fig.add_subplot(gs[0, 0])
+        if 'glm_r2' in dp:
+            ax1.hist(dp['glm_r2'], bins=15, color='darkorange', alpha=0.8, edgecolor='k')
+            ax1.axvline(np.nanmean(dp['glm_r2']), color='r', linestyle='--', label=f"Unit mean: {np.nanmean(dp['glm_r2']):.2f}")
+            if 'glm_pop_r2_null' in dp and len(dp['glm_pop_r2_null']) > 0:
+                ax1.axvline(np.nanmean(dp['glm_pop_r2_null']), color='k', linestyle=':', label=f"Null mean: {np.nanmean(dp['glm_pop_r2_null']):.2f}")
+            ax1.set_xlabel("GLM R2 Score")
+            ax1.set_title("Single-Unit GLM Encoding (Blocked CV)")
+            ax1.legend()
+
+        # 2. GLM Weights
+        ax2 = fig.add_subplot(gs[0, 1])
+        if 'glm_weights' in dp:
+            ax2.bar(dp['glm_names'], dp['glm_weights'], color='teal', alpha=0.8)
+            ax2.set_ylabel("Mean Abs Beta Weight")
+            ax2.set_title("GLM Feature Importance")
+
+        # 3. Joint States (PCA plot mock)
+        ax3 = fig.add_subplot(gs[0, 2])
+        if 'hmm_trans' in dp:
+            sns.heatmap(dp['hmm_trans'], cmap='magma', annot=True, fmt=".2f", ax=ax3)
+            ax3.set_xlabel("To State")
+            ax3.set_ylabel("From State")
+            ax3.set_title("Joint HMM Transition Matrix")
+
+        # 4. State Dwell Times
+        ax4 = fig.add_subplot(gs[1, 0])
+        if 'dwells' in dp and len(dp['dwells']) > 0:
+            ax4.hist(dp['dwells'], bins=np.linspace(0, 5, 20), color='purple', alpha=0.7)
+            ax4.set_xlabel("Dwell Time (s)")
+            ax4.set_ylabel("Count")
+            ax4.set_title("Latent State Stickiness")
+
+        # 5. DA-PC1 cross-correlation
+        ax5 = fig.add_subplot(gs[1, 1])
+        if 'gc_da_pc1' in dp:
+            ax5.plot(dp['gc_lags'], dp['gc_da_pc1'], color='blue', lw=2)
+            ax5.axvline(0, color='k', linestyle='--')
+            ax5.set_xlabel("Lag (s) DA vs Neural PC1")
+            ax5.set_title("Cross-Correlation (DA vs Pop)")
+
+        # 6. PC1-Speed cross-correlation
+        ax6 = fig.add_subplot(gs[1, 2])
+        if 'gc_pc1_spd' in dp:
+            ax6.plot(dp['gc_lags'], dp['gc_pc1_spd'], color='green', lw=2)
+            ax6.axvline(0, color='k', linestyle='--')
+            ax6.set_xlabel("Lag (s) Neural PC1 vs Speed")
+            ax6.set_title("Cross-Correlation (Pop vs Speed)")
+
+        # 7. Attractor P-Vel
+        ax7 = fig.add_subplot(gs[2, 0])
+        if 'att_pre_vel' in dp and len(dp['att_pre_vel']) > 0:
+            sns.kdeplot(dp['att_base_vel'], fill=True, color='gray', label='Quiescence', ax=ax7)
+            sns.kdeplot(dp['att_pre_vel'], fill=True, color='red', label='Pre-Onset', ax=ax7)
+            ax7.set_xlabel("Neural Trajectory Speed")
+            ax7.set_title("Attractor Escapes (Pre-Move Velocity)")
+            ax7.legend()
+
+        # 8. Attractor P-Var
+        ax8 = fig.add_subplot(gs[2, 1])
+        if 'att_pre_var' in dp and len(dp['att_pre_var']) > 0:
+            sns.kdeplot(dp['att_base_var'], fill=True, color='gray', label='Quiescence', ax=ax8)
+            sns.kdeplot(dp['att_pre_var'], fill=True, color='firebrick', label='Pre-Onset', ax=ax8)
+            ax8.set_xlabel("Neural State Variance")
+            ax8.set_title("Metastable Instability (Pre-Move Variance)")
+            ax8.legend()
+
+        # 9. Summary
+        ax9 = fig.add_subplot(gs[2, 2])
+        ax9.axis('off')
+        col1 = (
+            f"--- Computational Models ---\n"
+            f"GLM Mean R2 (units): {metrics.get('glm_mean_r2', np.nan):.3f}\n"
+            f"GLM Pop R2 (obs/null): {metrics.get('glm_pop_r2_obs', np.nan):.3f} / {metrics.get('glm_pop_r2_null_mean', np.nan):.3f}\n"
+            f"GLM Pop p vs null: {metrics.get('glm_pop_r2_p', np.nan):.3g}\n"
+            f"GLM CV folds/gap: {int(metrics.get('glm_cv_folds', 0))}/{int(metrics.get('glm_cv_gap_frames', 0))}\n"
+            f"Mean Dwell Time: {metrics.get('mean_dwell_time', np.nan):.2f}s\n"
+            f"Pre-Move Att Vel Inc: {metrics.get('attractor_velocity_increase', np.nan):.3f}\n"
+        )
+        ax9.text(0.1, 0.5, col1, fontsize=11, va='center', ha='left', family='monospace')
+
+        fig.savefig(out_file, dpi=300)
+        plt.close(fig)
+    except Exception as exc:
+        logger.error(f"Tier 5 dashboard plotting failed: {exc}", exc_info=True)
+        if fig is not None:
+            plt.close(fig)
+        _save_dashboard_fallback(
+            out_file,
+            f"Tier 5: Computational Modeling & Generative Dynamics | {paths.mouse_id}",
+            metrics,
+            exc,
+        )
+
     csv_file = out_dir / "tier5_modeling_summary.csv"
-    import os
-    mode = 'a' if csv_file.exists() else 'w'
-    header = not csv_file.exists()
-    df.to_csv(csv_file, mode=mode, header=header, index=False)
+    _upsert_summary_row(csv_file, metrics)
     logger.info(f"Tier 5 completed. Saved to {csv_file}")
 
 ###############################################################################
@@ -3680,6 +3853,8 @@ def _collect_tier_csvs(base_path: Path):
 
     for pd_dir in post_dirs:
         for csv_file in pd_dir.rglob("*_summary.csv"):
+            if csv_file.name.startswith("._"):
+                continue  # skip macOS resource-fork metadata files
             tier_name = csv_file.stem  # e.g. "tier1_behavior_summary"
             try:
                 df = pd.read_csv(csv_file)
@@ -3702,51 +3877,117 @@ def _collect_tier_csvs(base_path: Path):
     return tier_frames
 
 
-def _run_genotype_tests(df, metric_cols, group_col='genotype'):
-    """Run Mann-Whitney U tests for each metric between genotype groups.
+_EXCLUDED_GENOTYPE_METRICS = {
+    # Analysis metadata / config knobs, not biological outcomes.
+    'tier5_fast_mode',
+    'decoding_fast_mode',
+    'glm_cv_folds',
+    'glm_cv_gap_frames',
+    'glm_null_shuffles',
+    'glm_stride',
+    'decoding_lag_count',
+    'decoding_stride',
+    'decoding_null_shuffles_lag',
+    'decoding_null_shuffles_main',
+    'decoding_cv_gap_frames',
+    'decoding_null_cv_folds',
+    'decoding_cv_folds',
+    'decoding_feature_dims',
+}
 
-    Returns a DataFrame with columns:
-        metric, U_stat, p_value, effect_size_r, mean_WT, mean_KO,
-        median_WT, median_KO, n_WT, n_KO, p_fdr
+
+def _select_genotype_metric_columns(df, id_cols):
+    """Return numeric biological metric columns for KO-vs-WT testing."""
+    metric_cols = []
+    for col in df.columns:
+        if col in id_cols:
+            continue
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        if col in _EXCLUDED_GENOTYPE_METRICS:
+            continue
+        metric_cols.append(col)
+    return metric_cols
+
+
+def _run_genotype_tests(df, metric_cols, group_col='genotype', unit_col='mouse'):
+    """Genotype comparison with the MOUSE as the unit of analysis.
+
+    Sessions from the same animal are not independent, so they are first averaged per mouse and
+    the p-value comes from an exact label-permutation test on the mouse means. With 2 WT vs 2 KO
+    the smallest attainable two-sided p is 1/3: that is the honest answer for this cohort, and the
+    table should be read for effect size / separation, not significance.
+
+    Columns: metric, p_value (mouse-level exact permutation), effect_size_r (rank-biserial on mouse
+    means), complete_separation, n_mice_<g>, mean/median per group (of mouse means), n_<g> (sessions),
+    p_session_level (old Mann-Whitney over sessions: PSEUDO-REPLICATED, reference only), p_fdr.
     """
+    from itertools import combinations
     from scipy.stats import mannwhitneyu
 
-    groups = df[group_col].dropna().unique()
+    df = df[df[group_col].isin(['WT', 'KO'])].copy()
+    groups = sorted(df[group_col].dropna().unique())
     if len(groups) < 2:
-        logger.warning(f"Need at least 2 genotype groups, found: {groups}")
+        logger.warning(f"Need at least 2 genotype groups after filtering, found: {groups}")
         return pd.DataFrame()
-
-    # Use first two groups alphabetically so KO < WT
-    groups = sorted(groups)
-    g1_label, g2_label = groups[0], groups[1]
-    g1 = df[df[group_col] == g1_label]
-    g2 = df[df[group_col] == g2_label]
+    g1_label, g2_label = groups[0], groups[1]  # KO, WT
+    if unit_col not in df.columns:
+        logger.warning(f"'{unit_col}' column missing: treating every row as an independent animal.")
+        df[unit_col] = np.arange(len(df)).astype(str)
+    df[unit_col] = df[unit_col].astype(str)
 
     results = []
     for col in metric_cols:
-        a = g1[col].dropna().values
-        b = g2[col].dropna().values
+        vals = pd.to_numeric(df[col], errors='coerce')
+        ok = np.isfinite(vals.values)
+        sub = df.loc[ok, [group_col, unit_col]].copy()
+        sub['v'] = vals.values[ok]
+        if sub.empty or np.max(np.abs(sub['v'].values)) > 1e12:
+            continue
+        per_mouse = sub.groupby([group_col, unit_col])['v'].mean().reset_index()
+        a = per_mouse.loc[per_mouse[group_col] == g1_label, 'v'].values
+        b = per_mouse.loc[per_mouse[group_col] == g2_label, 'v'].values
         if len(a) < 2 or len(b) < 2:
             continue
+        if np.nanstd(np.concatenate([a, b])) == 0:
+            continue
+        # exact permutation test on the difference of mouse means
+        allv = np.concatenate([a, b]); n1 = len(a); idx_all = np.arange(len(allv))
+        obs = abs(a.mean() - b.mean())
+        n_perm = 0; n_ge = 0
+        for comb in combinations(idx_all, n1):
+            m = np.zeros(len(allv), bool); m[list(comb)] = True
+            n_perm += 1
+            if abs(allv[m].mean() - allv[~m].mean()) >= obs - 1e-12:
+                n_ge += 1
+            if n_perm >= 20000:
+                break
+        p_val = n_ge / n_perm
+        # rank-biserial effect size on mouse means (+1 / -1 = complete separation)
+        gt = sum((x > y) for x in a for y in b); lt = sum((x < y) for x in a for y in b)
+        r_effect = (lt - gt) / (len(a) * len(b))      # sign convention kept from the old code (1 - 2U/n1n2)
+        # legacy session-level test, for reference only
+        sa = sub.loc[sub[group_col] == g1_label, 'v'].values
+        sb = sub.loc[sub[group_col] == g2_label, 'v'].values
         try:
-            u_stat, p_val = mannwhitneyu(a, b, alternative='two-sided')
-            # Rank-biserial r as effect size
-            n1, n2 = len(a), len(b)
-            r_effect = 1 - (2 * u_stat) / (n1 * n2)
+            u_stat, p_sess = mannwhitneyu(sa, sb, alternative='two-sided')
         except Exception:
-            u_stat, p_val, r_effect = np.nan, np.nan, np.nan
-
+            u_stat, p_sess = np.nan, np.nan
         results.append({
             'metric': col,
             'U_stat': u_stat,
             'p_value': p_val,
             'effect_size_r': r_effect,
+            'complete_separation': bool(a.max() < b.min() or a.min() > b.max()),
             f'mean_{g1_label}': np.mean(a),
             f'mean_{g2_label}': np.mean(b),
             f'median_{g1_label}': np.median(a),
             f'median_{g2_label}': np.median(b),
-            f'n_{g1_label}': n1,
-            f'n_{g2_label}': n2,
+            f'n_{g1_label}': len(sa),
+            f'n_{g2_label}': len(sb),
+            f'n_mice_{g1_label}': len(a),
+            f'n_mice_{g2_label}': len(b),
+            'p_session_level': p_sess,
         })
 
     if not results:
@@ -3759,16 +4000,18 @@ def _run_genotype_tests(df, metric_cols, group_col='genotype'):
     n_tests = len(pvals)
     sorted_idx = np.argsort(pvals)
     sorted_pvals = pvals[sorted_idx]
-    fdr = np.empty(n_tests)
-    for i, idx in enumerate(sorted_idx):
+    fdr_sorted = np.empty(n_tests)
+    for i in range(n_tests):
         rank = i + 1
-        fdr[idx] = sorted_pvals[i] * n_tests / rank
-    # Enforce monotonicity (reverse pass)
-    fdr_corrected = np.minimum.accumulate(fdr[np.argsort(sorted_idx)][::-1])[::-1]
-    fdr_corrected = np.clip(fdr_corrected, 0, 1)
-    res_df['p_fdr'] = fdr_corrected
+        fdr_sorted[i] = sorted_pvals[i] * n_tests / rank
+    fdr_sorted = np.minimum.accumulate(fdr_sorted[::-1])[::-1]
+    fdr_sorted = np.clip(fdr_sorted, 0, 1)
+    fdr = np.empty(n_tests)
+    fdr[sorted_idx] = fdr_sorted
+    res_df['p_fdr'] = fdr
 
-    res_df = res_df.sort_values('p_fdr')
+    res_df['abs_r'] = res_df['effect_size_r'].abs()
+    res_df = res_df.sort_values(['p_fdr', 'abs_r'], ascending=[True, False]).drop(columns='abs_r')
     return res_df
 
 
@@ -3777,6 +4020,8 @@ def _plot_genotype_dashboard(df, test_results, tier_name, out_dir, top_n=12):
     if test_results.empty or 'genotype' not in df.columns:
         return
 
+    # Filter to WT/KO only; skip rows with unknown/missing genotype
+    df = df[df['genotype'].isin(['WT', 'KO'])].copy()
     groups = sorted(df['genotype'].dropna().unique())
     if len(groups) < 2:
         return
@@ -3857,6 +4102,166 @@ def _plot_genotype_dashboard(df, test_results, tier_name, out_dir, top_n=12):
     plt.close(fig)
 
 
+def _sanitize_filename(value):
+    """Convert a string into a safe, compact filename stem."""
+    cleaned = ''.join(ch.lower() if ch.isalnum() else '_' for ch in str(value))
+    while '__' in cleaned:
+        cleaned = cleaned.replace('__', '_')
+    return cleaned.strip('_')
+
+
+def _metric_display_name(metric: str) -> str:
+    """Convert a snake_case metric name to a human-readable label."""
+    _map = {
+        'peak_speed_cm_s': 'Peak Speed (cm/s)',
+        'mean_abs_acceleration': 'Mean |Acceleration| (cm/s²)',
+        'peak_acceleration': 'Peak Acceleration (cm/s²)',
+        'total_distance_cm': 'Total Distance (cm)',
+        'time_moving_perc': 'Time Moving (%)',
+        'avg_speed_moving_cm_s': 'Mean Speed during Movement (cm/s)',
+        'movement_bout_freq_per_min': 'Movement Bout Rate (bouts/min)',
+        'avg_bout_duration_sec': 'Mean Bout Duration (s)',
+        'time_in_center_perc': 'Time in Centre (%)',
+        'spatial_entropy': 'Spatial Coverage Entropy',
+        'homebase_revisits': 'Homebase Revisits',
+        'cumulative_area_ratio_first_last_half': 'Novel Area Ratio (1st/2nd half)',
+        'path_tortuosity_mean': 'Path Tortuosity',
+        'bout_peak_accel_mean': 'Bout Peak Acceleration (cm/s²)',
+        'bout_peak_decel_mean': 'Bout Peak Deceleration (cm/s²)',
+        'turn_angle_mean_rad_per_frame': 'Turn Angle (rad/frame)',
+        'vame_motif_entropy': 'VAME Motif Usage Entropy',
+        'vame_transition_prob': 'VAME Transition Probability',
+        'vame_sequence_cond_entropy': 'VAME Sequence Cond. Entropy',
+        'vame_sequence_mutual_info': 'VAME Sequence Mutual Info (bits)',
+        'vame_max_transition_prob': 'VAME Max Transition Prob',
+        'vame_combined_stereotypy_index': 'VAME Stereotypy Index (CSI)',
+        'vame_avg_bout_duration_frames': 'VAME Mean Bout Duration (frames)',
+        'vame_max_bout_duration_frames': 'VAME Max Bout Duration (frames)',
+        'vame_repetitive_behavior_index': 'VAME Repetitive Behaviour Index',
+        'vame_autocorr_lag30_prob': 'VAME Autocorr Lag-30',
+        'vame_latent_rqa_rec': 'Latent RQA Recurrence',
+        'vame_latent_rqa_det': 'Latent RQA Determinism',
+        'vame_latent_rqa_lmax': 'Latent RQA Lmax',
+        'vame_latent_cov_trace': 'Latent Covariance Trace',
+        'vame_latent_participation_ratio': 'Latent Participation Ratio',
+        'vame_latent_pca1_var': 'Latent PCA1 Variance Explained',
+        'vame_latent_pca3_var': 'Latent PCA1-3 Variance Explained',
+        'vame_latent_autocorr_lag1': 'Latent Autocorr Lag-1',
+        'vame_latent_ar1_r2': 'Latent AR(1) R²',
+        'vame_latent_velocity_mean': 'Latent Trajectory Speed (mean)',
+        'vame_latent_velocity_var': 'Latent Trajectory Speed (var)',
+        'vame_latent_tortuosity': 'Latent Trajectory Tortuosity',
+        'vame_latent_lyapunov': 'Latent Lyapunov Exponent (approx)',
+        'vame_latent_half_session_dtw': 'Latent DTW Half-Session',
+        'rqa_determinism': 'RQA Determinism',
+        'rqa_laminarity': 'RQA Laminarity',
+        'rqa_trapping_time': 'RQA Trapping Time',
+        'da_speed_corr': 'DA–Speed Correlation (r)',
+        'da_transient_rate_move': 'DA Transient Rate — Moving (events/min)',
+        'da_transient_rate_rest': 'DA Transient Rate — Rest (events/min)',
+        'da_avg_peak_amplitude_dff': 'DA Peak Amplitude (dF/F)',
+        'da_pre_move_ramp_slope': 'DA Pre-Movement Ramp Slope',
+        'prop_speed_coded': 'Fraction Speed-Coded Units',
+        'prop_pos_modulated': 'Fraction Movement-Excited Units',
+        'prop_neg_modulated': 'Fraction Movement-Inhibited Units',
+        'avg_fr_move': 'Mean FR during Movement (Hz)',
+        'avg_fr_rest': 'Mean FR at Rest (Hz)',
+        'prop_beta_locked': 'Fraction Beta Phase-Locked',
+        'prop_theta_locked': 'Fraction Theta Phase-Locked',
+        'avg_beta_plv': 'Mean Beta PLV',
+        'avg_theta_plv': 'Mean Theta PLV',
+    }
+    return _map.get(metric, metric.replace('_', ' ').title())
+
+
+def _plot_single_genotype_metric(df, metric_row, out_file):
+    """Create one standalone KO vs WT figure for a single metric."""
+    metric = metric_row['metric']
+    if metric not in df.columns:
+        return False
+
+    # Restrict to WT/KO only and drop NaN
+    sub = df[df['genotype'].isin(['WT', 'KO'])][['genotype', metric]].dropna()
+    if sub.empty:
+        return False
+
+    groups = sorted(sub['genotype'].dropna().unique())
+    if len(groups) < 2:
+        return False
+
+    # Muted, minimal palette — no vivid accent colours
+    palette = {'KO': '#888888', 'WT': '#333333'}
+
+    fig, ax = plt.subplots(figsize=(5.5, 4.8))
+    fig.patch.set_facecolor('white')
+    ax.set_facecolor('white')
+    ax.spines[['top', 'right']].set_visible(False)
+
+    for gi, grp in enumerate(groups):
+        vals = sub[sub['genotype'] == grp][metric].values
+        if len(vals) == 0:
+            continue
+
+        bp = ax.boxplot(
+            [vals], positions=[gi], widths=0.45,
+            patch_artist=True, showfliers=False,
+            medianprops=dict(color='black', linewidth=1.5),
+            whiskerprops=dict(color='#555555'),
+            capprops=dict(color='#555555'),
+        )
+        bp['boxes'][0].set_facecolor(palette.get(grp, '#888888'))
+        bp['boxes'][0].set_alpha(0.25)
+        bp['boxes'][0].set_edgecolor('#333333')
+
+        rng = np.random.default_rng(seed=gi)
+        jitter = rng.uniform(-0.11, 0.11, len(vals))
+        ax.scatter(
+            np.full(len(vals), gi) + jitter,
+            vals,
+            color=palette.get(grp, '#888888'),
+            s=30,
+            alpha=0.8,
+            edgecolors='none',
+        )
+
+    p_fdr = metric_row.get('p_fdr', np.nan)
+    effect = metric_row.get('effect_size_r', np.nan)
+
+    stars = '***' if p_fdr < 0.001 else '**' if p_fdr < 0.01 else '*' if p_fdr < 0.05 else '†' if p_fdr < 0.1 else 'ns'
+    display_name = _metric_display_name(metric)
+    ax.set_title(
+        f"{display_name}\np={p_fdr:.3g} {stars}  |  r = {effect:.2f}",
+        fontsize=11,
+        pad=8,
+    )
+    ax.set_xticks(range(len(groups)))
+    ax.set_xticklabels(groups, fontsize=12)
+    ax.set_ylabel(display_name, fontsize=10)
+    ax.tick_params(axis='y', labelsize=9)
+
+    # Compact stats in corner
+    mean_wt = metric_row.get('mean_WT', np.nan)
+    mean_ko = metric_row.get('mean_KO', np.nan)
+    n_wt = metric_row.get('n_WT', '')
+    n_ko = metric_row.get('n_KO', '')
+    try:
+        stat_txt = f"mean  WT={mean_wt:.3g}  KO={mean_ko:.3g}\nn  WT={int(n_wt)}  KO={int(n_ko)}"
+    except Exception:
+        stat_txt = f"mean  WT={mean_wt}  KO={mean_ko}"
+    ax.text(
+        0.98, 0.98, stat_txt,
+        transform=ax.transAxes,
+        ha='right', va='top',
+        fontsize=8,
+        color='#444444',
+    )
+
+    fig.tight_layout()
+    fig.savefig(out_file, dpi=220, bbox_inches='tight')
+    plt.close(fig)
+    return True
+
+
 def analyze_of_genotype_comparison(paths: DataPaths):
     """Tier 6: Cross-session KO vs WT genotype comparison.
 
@@ -3866,6 +4271,7 @@ def analyze_of_genotype_comparison(paths: DataPaths):
     1. Per-tier statistical test tables (Mann-Whitney U, FDR-corrected).
     2. Per-tier dashboard figures (box-strip plots + effect-size forest plot).
     3. A combined summary CSV of all significant results.
+    4. A presentation-ready folder of one-figure-per-result outputs.
 
     Prerequisites
     -------------
@@ -3911,9 +4317,9 @@ def analyze_of_genotype_comparison(paths: DataPaths):
             )
             continue
 
-        # Identify numeric metric columns (exclude identifiers)
+        # Identify numeric biological metric columns (exclude identifiers + config)
         id_cols = {'mouse', 'date', 'genotype'}
-        metric_cols = [c for c in df.columns if c not in id_cols and pd.api.types.is_numeric_dtype(df[c])]
+        metric_cols = _select_genotype_metric_columns(df, id_cols)
         if not metric_cols:
             continue
 
@@ -3949,7 +4355,7 @@ def analyze_of_genotype_comparison(paths: DataPaths):
             continue
         g1, g2 = groups[0], groups[1]
         id_cols = {'mouse', 'date', 'genotype'}
-        feat_cols = [c for c in df.columns if c not in id_cols and pd.api.types.is_numeric_dtype(df[c])]
+        feat_cols = _select_genotype_metric_columns(df, id_cols)
         if len(feat_cols) < 3:
             continue
 
@@ -4027,6 +4433,52 @@ def analyze_of_genotype_comparison(paths: DataPaths):
         combined = combined.sort_values('p_fdr')
         combined.to_csv(out_dir / "genotype_all_tiers_stats.csv", index=False)
 
+        # Presentation-ready single figures, one result at a time.
+        presentation_dir = out_dir / "presentation_figures"
+        presentation_dir.mkdir(parents=True, exist_ok=True)
+
+        # Remove old presentation figures to avoid stale carry-over between reruns.
+        for old_png in presentation_dir.glob("*.png"):
+            if old_png.name.startswith("._"):
+                continue
+            try:
+                old_png.unlink()
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                logger.warning(f"Could not remove stale figure {old_png}: {exc}")
+
+        presentation_rows = []
+        # Export all meaningful effects for presentation, sorted by strength.
+        cand = combined.copy()
+        cand['abs_r'] = cand['effect_size_r'].abs()
+        presentation_hits = (
+            cand[cand['abs_r'] >= 0.10]
+            .sort_values(['p_fdr', 'abs_r'], ascending=[True, False])
+        )
+        if presentation_hits.empty:
+            presentation_hits = combined.sort_values(['p_fdr']).copy()
+
+        for rank, (_, row) in enumerate(presentation_hits.iterrows(), start=1):
+            safe_metric = _sanitize_filename(f"{row['tier']}_{row['metric']}")
+            fig_name = f"{rank:02d}_{safe_metric}.png"
+            fig_path = presentation_dir / fig_name
+            if _plot_single_genotype_metric(df=tier_frames[row['tier']], metric_row=row, out_file=fig_path):
+                presentation_rows.append({
+                    'rank': rank,
+                    'tier': row['tier'],
+                    'metric': row['metric'],
+                    'p_fdr': row.get('p_fdr', np.nan),
+                    'effect_size_r': row.get('effect_size_r', np.nan),
+                    'figure_file': fig_name,
+                })
+
+        if presentation_rows:
+            pd.DataFrame(presentation_rows).to_csv(
+                out_dir / "presentation_figure_manifest.csv",
+                index=False,
+            )
+
         # Top hits figure
         top = combined[combined['p_fdr'] < 0.1].head(30)
         if len(top) > 0:
@@ -4051,13 +4503,1688 @@ def analyze_of_genotype_comparison(paths: DataPaths):
         logger.warning("No tier had enough genotype data for comparison.")
 
 
+# =====================================================================================
+# VAME Motif -> Behavior labelling via DLC kinematics
+# =====================================================================================
+
+def _discover_vame_method(paths: DataPaths):
+    """
+    Auto-discover an available (method, n_clusters) pair under VAME_Stability.
+
+    The existing pipeline hard-codes kmeans-15, but inference projects in this repo
+    ship with kmeans-10 / hmm-10. Scan the matching session directory and return the
+    best available pairing (prefer kmeans, then the largest cluster count).
+    """
+    if not paths.vame_dir or not paths.vame_dir.exists():
+        return None
+    results_dir = paths.vame_dir / "results"
+    if not results_dir.exists():
+        return None
+
+    session_dirs = [d for d in results_dir.iterdir() if d.is_dir()]
+    if not session_dirs:
+        return None
+
+    # Prefer the session directory matching this day (same logic as VAMEDataLoader.load).
+    session_dir = None
+    date_str = getattr(paths, 'date_yyyymmdd', None)
+    if date_str:
+        try:
+            from datetime import datetime
+            iso = date_str
+            for fmt in ("%Y-%m-%d", "%m%d%Y", "%y%m%d", "%Y%m%d"):
+                try:
+                    iso = datetime.strptime(date_str, fmt).strftime("%Y-%m-%d")
+                    break
+                except ValueError:
+                    continue
+            for sd in session_dirs:
+                if iso in sd.name:
+                    session_dir = sd
+                    break
+        except Exception:
+            pass
+    if session_dir is None:
+        session_dir = session_dirs[0]
+
+    stability_dir = session_dir / "VAME_Stability"
+    if not stability_dir.exists():
+        return None
+
+    candidates = []
+    for d in stability_dir.iterdir():
+        if not d.is_dir() or '-' not in d.name:
+            continue
+        method, _, n_str = d.name.rpartition('-')
+        if not n_str.isdigit():
+            continue
+        # Only keep directories that actually contain a label file.
+        if not list(d.glob(f"*{method}_label*.npy")):
+            continue
+        candidates.append((method, int(n_str)))
+
+    if not candidates:
+        return None
+
+    # Prefer kmeans over hmm, then the largest cluster count.
+    method_rank = {'kmeans': 0, 'hmm': 1}
+    candidates.sort(key=lambda mc: (method_rank.get(mc[0], 9), -mc[1]))
+    return candidates[0]
+
+
+def _compute_per_frame_posture(df_dlc: pd.DataFrame, strobe_path=None, px_per_cm: float = 30.0,
+                               video_fs: int = 60):
+    """
+    Compute per-frame posture / kinematic features from DLC keypoints.
+
+    Returns a dict of equal-length numpy arrays (one value per DLC frame) plus the
+    median frame interval `dt`. All distances are in centimetres, speeds in cm/s,
+    angular quantities in rad and rad/s.
+
+    Bodyparts expected (HRNet open-field model): Snout, RF, LF, RH, LH, Tail.
+    Missing parts are handled gracefully — features that need them become NaN.
+    """
+    scorer = df_dlc.columns.get_level_values(0).unique()[0]
+    available = set(df_dlc.columns.get_level_values(1).unique())
+
+    def _interp(part):
+        if part not in available:
+            return None, None
+        x = df_dlc[(scorer, part, 'x')].copy()
+        y = df_dlc[(scorer, part, 'y')].copy()
+        bad = df_dlc[(scorer, part, 'likelihood')] < 0.8
+        x[bad], y[bad] = np.nan, np.nan
+        x = x.interpolate().ffill().bfill().values / px_per_cm
+        y = y.interpolate().ffill().bfill().values / px_per_cm
+        return gaussian_filter1d(x, sigma=2), gaussian_filter1d(y, sigma=2)
+
+    parts = {}
+    for p in ('Snout', 'RF', 'LF', 'RH', 'LH', 'Tail'):
+        px, py = _interp(p)
+        if px is not None:
+            parts[p] = (px, py)
+
+    if not parts:
+        raise ValueError("No usable DLC bodyparts found for posture features.")
+
+    n = len(next(iter(parts.values()))[0])
+
+    # Body centroid (mean over all tracked parts)
+    cx = np.nanmean([v[0] for v in parts.values()], axis=0)
+    cy = np.nanmean([v[1] for v in parts.values()], axis=0)
+
+    # Time base
+    strobe_times = None
+    if strobe_path is not None and Path(strobe_path).exists():
+        st = np.load(strobe_path, mmap_mode='r').flatten()
+        if abs(len(st) - n) < 10:
+            strobe_times = st[:min(len(st), n)]
+        else:
+            # Previously silent: a fixed 60 Hz clock is NOT aligned to spikes / dopamine.
+            logger.error(f"DLC frames ({n}) and strobes ({len(st)}) differ by >= 10: posture features fall back "
+                         f"to a fixed {video_fs} Hz clock and are NOT aligned to the neural data.")
+            import warnings as _w
+            _w.warn("Posture time base is not aligned to the neural clock (strobe/frame mismatch).", RuntimeWarning)
+    if strobe_times is not None:
+        m = len(strobe_times)
+        cx, cy = cx[:m], cy[:m]
+        for k in parts:
+            parts[k] = (parts[k][0][:m], parts[k][1][:m])
+        n = m
+        t = strobe_times
+        dt_arr = np.diff(t)
+        dt_arr[dt_arr <= 0] = np.nan
+        dt = float(np.nanmedian(dt_arr)) if np.any(np.isfinite(dt_arr)) else 1.0 / video_fs
+    else:
+        dt = 1.0 / video_fs
+        dt_arr = np.full(max(n - 1, 1), dt)
+
+    def _speed(x, y):
+        d = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2)
+        s = d / dt_arr
+        return np.concatenate([[0.0], np.nan_to_num(s, nan=0.0)])
+
+    speed = _speed(cx, cy)
+    accel = np.concatenate([[0.0], np.diff(speed) / dt])
+
+    feats = {'speed': speed, 'accel': accel, 'centroid_x': cx, 'centroid_y': cy}
+
+    # Body axis: Snout <-> Tail
+    if 'Snout' in parts and 'Tail' in parts:
+        sx, sy = parts['Snout']
+        tx, ty = parts['Tail']
+        feats['body_length'] = np.sqrt((sx - tx) ** 2 + (sy - ty) ** 2)
+        heading = np.arctan2(sy - ty, sx - tx)
+        dheading = np.diff(np.unwrap(heading))
+        feats['angular_speed'] = np.concatenate([[0.0], np.abs(dheading) / dt_arr])
+        # Body curvature: angle Snout - centroid - Tail (pi = perfectly straight)
+        v1x, v1y = sx - cx, sy - cy
+        v2x, v2y = tx - cx, ty - cy
+        dot = v1x * v2x + v1y * v2y
+        mag = np.sqrt(v1x ** 2 + v1y ** 2) * np.sqrt(v2x ** 2 + v2y ** 2)
+        feats['curvature'] = np.arccos(np.clip(dot / np.where(mag == 0, np.nan, mag), -1, 1))
+    else:
+        feats['body_length'] = np.full(n, np.nan)
+        feats['angular_speed'] = np.zeros(n)
+        feats['curvature'] = np.full(n, np.nan)
+
+    # Limb extension: mean paw distance from centroid
+    paws = [parts[p] for p in ('RF', 'LF', 'RH', 'LH') if p in parts]
+    if paws:
+        feats['paw_spread'] = np.nanmean(
+            [np.sqrt((px - cx) ** 2 + (py - cy) ** 2) for px, py in paws], axis=0)
+    else:
+        feats['paw_spread'] = np.full(n, np.nan)
+
+    # Front-hind extension (gait / stretch)
+    front = [parts[p] for p in ('RF', 'LF') if p in parts]
+    hind = [parts[p] for p in ('RH', 'LH') if p in parts]
+    if front and hind:
+        fx = np.nanmean([p[0] for p in front], axis=0)
+        fy = np.nanmean([p[1] for p in front], axis=0)
+        hx = np.nanmean([p[0] for p in hind], axis=0)
+        hy = np.nanmean([p[1] for p in hind], axis=0)
+        feats['front_hind_dist'] = np.sqrt((fx - hx) ** 2 + (fy - hy) ** 2)
+    else:
+        feats['front_hind_dist'] = np.full(n, np.nan)
+
+    return feats, dt
+
+
+# Behavior label used for grooming-like motifs (contracted body, low speed)
+_GROOMING_LABEL = 'Pause / groom (contracted)'
+
+# Feature columns characterised per motif (display name -> internal key)
+_MOTIF_FEATURE_KEYS = [
+    ('speed', 'Speed (cm/s)'),
+    ('angular_speed', 'Angular speed (rad/s)'),
+    ('accel', 'Accel (cm/s^2)'),
+    ('body_length', 'Body length (cm)'),
+    ('curvature', 'Body curvature (rad)'),
+    ('paw_spread', 'Paw spread (cm)'),
+    ('front_hind_dist', 'Front-hind dist (cm)'),
+]
+
+
+def _label_motif_behavior(row, speed_terciles, ang_hi, bl_med):
+    """
+    Heuristic mapping of a motif's median kinematics to a behavior name.
+
+    Thresholds are anchored to the project-wide 2 cm/s movement threshold and to
+    within-session distributions (terciles / medians) so labels remain meaningful
+    across mice with different overall activity levels. Note: top-down 2D tracking
+    cannot resolve true rearing, so vertical behaviors are approximated by a
+    contracted body + low speed.
+    """
+    spd = row['speed_median']
+    ang = row['angular_speed_median']
+    bl = row['body_length_median']
+    move_thresh = 2.0
+    _, hi_cut = speed_terciles
+
+    if spd < move_thresh:
+        if ang >= ang_hi:
+            return 'Stationary turn / scan'
+        if np.isfinite(bl) and np.isfinite(bl_med):
+            if bl < 0.9 * bl_med:
+                return _GROOMING_LABEL
+            if bl > 1.1 * bl_med:
+                return 'Stretch-sniff (elongated)'
+        return 'Immobile / rest'
+    if spd >= hi_cut:
+        return 'Fast run (turning)' if ang >= ang_hi else 'Fast locomotion'
+    # moderate speed
+    return 'Exploratory turn' if ang >= ang_hi else 'Walk / explore'
+
+
+def analyze_vame_motif_kinematics(paths: DataPaths):
+    """
+    Characterise each VAME motif by the DLC kinematics of the frames it occupies,
+    then assign each motif a human-readable behavior label.
+
+    Outputs (under post_analysis/<day>/vame_motif_kinematics/):
+      * vame_motif_kinematics_summary.csv  - one row per motif, all features + label
+      * <mouse>_<date>_motif_kinematics.png - dashboard (feature heatmap, behavior
+        map, occupancy, per-motif speed distribution, legend)
+    """
+    logger.info("Running VAME motif -> behavior kinematic characterisation...")
+
+    if not paths.dlc_h5 or not Path(paths.dlc_h5).exists():
+        logger.warning("No DLC file available; skipping motif kinematics.")
+        return
+    disc = _discover_vame_method(paths)
+    if disc is None:
+        logger.warning("No VAME labels found; skipping motif kinematics.")
+        return
+    method, n_clusters = disc
+    logger.info(f"Using VAME {method}-{n_clusters} labels.")
+
+    # --- Load DLC + per-frame posture features ---
+    dlc_loader = DLCDataLoader(paths.base_path)
+    df_dlc = dlc_loader.load(paths.dlc_h5)
+    feats, dt = _compute_per_frame_posture(df_dlc, strobe_path=paths.strobe_seconds)
+
+    # --- Load VAME labels ---
+    vame_loader = VAMEDataLoader(paths.base_path)
+    vame_data = vame_loader.load(paths.vame_dir, method=method, n_clusters=n_clusters,
+                                 date_str=getattr(paths, 'date_yyyymmdd', None))
+    labels = np.asarray(vame_data['labels'])
+
+    # --- Align labels and per-frame features by frame index (start-aligned) ---
+    n_feat = len(feats['speed'])
+    n = min(len(labels), n_feat)
+    if abs(len(labels) - n_feat) > 0.05 * max(len(labels), n_feat):
+        logger.warning(
+            f"Large frame mismatch: {len(labels)} VAME labels vs {n_feat} DLC frames. "
+            f"Start-aligning to the first {n} frames."
+        )
+    labels = labels[:n]
+    feats = {k: v[:n] for k, v in feats.items()}
+
+    motif_ids = np.unique(labels)
+
+    # --- Bout durations per motif (for stickiness) ---
+    bout_starts = np.where(np.diff(labels) != 0)[0] + 1
+    runs = np.split(labels, bout_starts)
+    bout_lens = {m: [] for m in motif_ids}
+    for r in runs:
+        if len(r):
+            bout_lens[r[0]].append(len(r))
+
+    # --- Per-motif aggregation ---
+    rows = []
+    for m in motif_ids:
+        sel = labels == m
+        row = {
+            'mouse': paths.mouse_id,
+            'date': paths.date_str,
+            'genotype': getattr(paths, 'genotype', 'Unknown'),
+            'vame_method': f"{method}-{n_clusters}",
+            'motif_id': int(m),
+            'n_frames': int(np.sum(sel)),
+            'occupancy_pct': float(100.0 * np.sum(sel) / n),
+            'mean_bout_frames': float(np.mean(bout_lens[m])) if bout_lens[m] else 0.0,
+        }
+        for key, _ in _MOTIF_FEATURE_KEYS:
+            vals = feats[key][sel]
+            vals = vals[np.isfinite(vals)]
+            row[f'{key}_median'] = float(np.median(vals)) if len(vals) else np.nan
+            row[f'{key}_mean'] = float(np.mean(vals)) if len(vals) else np.nan
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+
+    # --- Behavior labelling (data-driven thresholds) ---
+    speed_med = df['speed_median'].to_numpy()
+    valid_speed = speed_med[np.isfinite(speed_med)]
+    if len(valid_speed) >= 3:
+        speed_terciles = (np.percentile(valid_speed, 33), np.percentile(valid_speed, 66))
+    else:
+        speed_terciles = (2.0, 8.0)
+    ang_med = df['angular_speed_median'].to_numpy()
+    valid_ang = ang_med[np.isfinite(ang_med)]
+    ang_hi = np.percentile(valid_ang, 66) if len(valid_ang) >= 3 else np.inf
+    bl_med = np.nanmedian(df['body_length_median'].to_numpy())
+
+    df['behavior_label'] = df.apply(
+        lambda r: _label_motif_behavior(r, speed_terciles, ang_hi, bl_med), axis=1)
+
+    # --- Save CSV ---
+    out_dir = _session_post_analysis_root(paths) / "vame_motif_kinematics"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_file = out_dir / "vame_motif_kinematics_summary.csv"
+    if csv_file.exists():
+        try:
+            prev = pd.read_csv(csv_file, on_bad_lines='skip')
+            prev = prev[~((prev.get('mouse').astype(str) == str(paths.mouse_id)) &
+                          (prev.get('date').astype(str) == str(paths.date_str)))]
+            df_out = pd.concat([prev, df], ignore_index=True)
+        except Exception:
+            df_out = df
+    else:
+        df_out = df
+    df_out.to_csv(csv_file, index=False)
+
+    # --- Dashboard figure ---
+    try:
+        _plot_motif_kinematics(paths, df, feats, labels, out_dir)
+    except Exception as e:
+        logger.warning(f"Motif kinematics plot failed: {e}")
+
+    logger.info(f"VAME motif kinematics complete. Saved to {csv_file}")
+    for _, r in df.iterrows():
+        logger.info(f"  Motif {int(r['motif_id']):2d} ({r['occupancy_pct']:4.1f}%): "
+                    f"{r['behavior_label']}  [speed={r['speed_median']:.1f} cm/s, "
+                    f"ang={r['angular_speed_median']:.2f} rad/s]")
+    return df
+
+
+def _plot_motif_kinematics(paths: DataPaths, df: pd.DataFrame, feats: dict,
+                           labels: np.ndarray, out_dir: Path):
+    """Render the motif -> behavior dashboard."""
+    motif_ids = df['motif_id'].to_numpy()
+    n_motifs = len(motif_ids)
+    cmap = plt.get_cmap('tab20' if n_motifs > 10 else 'tab10')
+    motif_colors = {int(m): cmap(i % cmap.N) for i, m in enumerate(motif_ids)}
+
+    fig = plt.figure(figsize=(20, 14))
+    fig.suptitle(
+        f"VAME Motif → Behavior Kinematics | {paths.mouse_id} | {paths.date_str} "
+        f"({df['vame_method'].iloc[0]})",
+        fontsize=18, fontweight='bold', y=0.97)
+    gs = GridSpec(2, 3, figure=fig, hspace=0.35, wspace=0.35)
+
+    # 1. Z-scored feature heatmap (motifs x features)
+    ax1 = fig.add_subplot(gs[0, 0])
+    feat_keys = [k for k, _ in _MOTIF_FEATURE_KEYS]
+    feat_names = [name for _, name in _MOTIF_FEATURE_KEYS]
+    mat = df[[f'{k}_median' for k in feat_keys]].to_numpy(dtype=float)
+    mu = np.nanmean(mat, axis=0)
+    sd = np.nanstd(mat, axis=0)
+    sd[sd == 0] = 1.0
+    z = (mat - mu) / sd
+    im = ax1.imshow(z, aspect='auto', cmap='coolwarm', vmin=-2, vmax=2)
+    ax1.set_xticks(range(len(feat_names)))
+    ax1.set_xticklabels(feat_names, rotation=45, ha='right', fontsize=8)
+    ax1.set_yticks(range(n_motifs))
+    ax1.set_yticklabels([f"M{int(m)}" for m in motif_ids], fontsize=8)
+    ax1.set_title("Per-motif kinematic profile (z-scored)")
+    fig.colorbar(im, ax=ax1, label='z')
+
+    # 2. Behavior map: speed vs angular speed (median per motif)
+    ax2 = fig.add_subplot(gs[0, 1])
+    sizes = 40 + df['occupancy_pct'].to_numpy() * 40
+    for i, (_, r) in enumerate(df.iterrows()):
+        ax2.scatter(r['speed_median'], r['angular_speed_median'],
+                    s=sizes[i], color=motif_colors[int(r['motif_id'])],
+                    edgecolor='k', alpha=0.85, zorder=3)
+        ax2.annotate(f"M{int(r['motif_id'])}",
+                     (r['speed_median'], r['angular_speed_median']),
+                     fontsize=8, ha='center', va='center', fontweight='bold')
+    ax2.axvline(2.0, color='gray', ls='--', alpha=0.5, label='move thr (2 cm/s)')
+    ax2.set_xlabel("Median speed (cm/s)")
+    ax2.set_ylabel("Median angular speed (rad/s)")
+    ax2.set_title("Behavior map (bubble ∝ occupancy)")
+    ax2.legend(fontsize=8)
+
+    # 3. Body length vs speed (posture map)
+    ax3 = fig.add_subplot(gs[0, 2])
+    for i, (_, r) in enumerate(df.iterrows()):
+        ax3.scatter(r['speed_median'], r['body_length_median'],
+                    s=sizes[i], color=motif_colors[int(r['motif_id'])],
+                    edgecolor='k', alpha=0.85, zorder=3)
+        ax3.annotate(f"M{int(r['motif_id'])}",
+                     (r['speed_median'], r['body_length_median']),
+                     fontsize=8, ha='center', va='center', fontweight='bold')
+    ax3.set_xlabel("Median speed (cm/s)")
+    ax3.set_ylabel("Median body length (cm)")
+    ax3.set_title("Posture map (elongation vs speed)")
+
+    # 4. Occupancy bar
+    ax4 = fig.add_subplot(gs[1, 0])
+    order = df.sort_values('occupancy_pct', ascending=False)
+    ax4.bar([f"M{int(m)}" for m in order['motif_id']], order['occupancy_pct'],
+            color=[motif_colors[int(m)] for m in order['motif_id']], alpha=0.85)
+    ax4.set_ylabel("Occupancy (%)")
+    ax4.set_title("Motif usage")
+    ax4.tick_params(axis='x', labelrotation=0, labelsize=8)
+
+    # 5. Per-motif speed distribution
+    ax5 = fig.add_subplot(gs[1, 1])
+    speed = feats['speed']
+    data = [speed[labels == m] for m in motif_ids]
+    bp = ax5.boxplot(data, positions=range(n_motifs), patch_artist=True,
+                     showfliers=False, widths=0.6)
+    for patch, m in zip(bp['boxes'], motif_ids):
+        patch.set_facecolor(motif_colors[int(m)])
+        patch.set_alpha(0.7)
+    ax5.set_xticks(range(n_motifs))
+    ax5.set_xticklabels([f"M{int(m)}" for m in motif_ids], fontsize=8)
+    ax5.axhline(2.0, color='gray', ls='--', alpha=0.5)
+    ax5.set_ylabel("Speed (cm/s)")
+    ax5.set_ylim(0, np.nanpercentile(speed, 99))
+    ax5.set_title("Speed distribution per motif")
+
+    # 6. Legend: motif -> behavior
+    ax6 = fig.add_subplot(gs[1, 2])
+    ax6.axis('off')
+    ax6.set_title("Motif → behavior", fontweight='bold')
+    lines = []
+    for _, r in df.sort_values('motif_id').iterrows():
+        lines.append(f"M{int(r['motif_id']):>2}  {r['occupancy_pct']:4.1f}%  {r['behavior_label']}")
+    ax6.text(0.0, 0.95, "\n".join(lines), va='top', ha='left',
+             family='monospace', fontsize=11, transform=ax6.transAxes)
+    ax6.text(0.0, 0.02,
+             "Heuristic labels from 2D top-down kinematics;\n"
+             "true rearing not resolvable (approximated by\ncontracted body + low speed).",
+             va='bottom', ha='left', fontsize=8, style='italic',
+             color='gray', transform=ax6.transAxes)
+
+    out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_motif_kinematics.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+# =====================================================================================
+# Neural patterns BEFORE behavior transitions (grooming entry vs general transitions)
+# =====================================================================================
+
+def _motif_behavior_mapping(labels: np.ndarray, feats: dict):
+    """Return {motif_id -> behavior label} from per-frame posture features.
+
+    Uses the same within-session thresholds as analyze_vame_motif_kinematics so
+    the grooming set is identical to the motif-kinematics dashboard.
+    """
+    motif_ids = np.unique(labels)
+    rows = []
+    for m in motif_ids:
+        sel = labels == m
+        row = {'motif_id': int(m)}
+        for key, _ in _MOTIF_FEATURE_KEYS:
+            v = feats[key][sel]
+            v = v[np.isfinite(v)]
+            row[f'{key}_median'] = float(np.median(v)) if len(v) else np.nan
+        rows.append(row)
+    df = pd.DataFrame(rows)
+
+    spd = df['speed_median'].to_numpy()
+    vs = spd[np.isfinite(spd)]
+    speed_terciles = (np.percentile(vs, 33), np.percentile(vs, 66)) if len(vs) >= 3 else (2.0, 8.0)
+    ang = df['angular_speed_median'].to_numpy()
+    va = ang[np.isfinite(ang)]
+    ang_hi = np.percentile(va, 66) if len(va) >= 3 else np.inf
+    bl_med = np.nanmedian(df['body_length_median'].to_numpy())
+
+    mapping = {int(r['motif_id']): _label_motif_behavior(r, speed_terciles, ang_hi, bl_med)
+               for _, r in df.iterrows()}
+    return mapping, df
+
+
+def _pop_peth(spike_times, spike_clusters, unique_clusters, event_times, pre, post, bin_size):
+    """Population PETH: (n_units x n_bins) mean firing rate (Hz) aligned to events."""
+    bins = np.arange(-pre, post + bin_size, bin_size)
+    centers = bins[:-1] + bin_size / 2
+    mat = np.zeros((len(unique_clusters), len(centers)))
+    if len(event_times) == 0:
+        return mat, centers
+    for j, cid in enumerate(unique_clusters):
+        st = spike_times[spike_clusters == cid]
+        if len(st) == 0:
+            continue
+        acc = np.zeros(len(centers))
+        for t in event_times:
+            lo = np.searchsorted(st, t - pre)
+            hi = np.searchsorted(st, t + post)
+            if hi > lo:
+                acc += np.histogram(st[lo:hi] - t, bins=bins)[0]
+        mat[j] = acc / (len(event_times) * bin_size)
+    return mat, centers
+
+
+def _pre_window_pop_vectors(spike_times, spike_clusters, unique_clusters, event_times, win):
+    """Per-event population vector of firing rates (Hz) in window `win` (rel. to event)."""
+    X = np.zeros((len(event_times), len(unique_clusters)))
+    dur = win[1] - win[0]
+    for j, cid in enumerate(unique_clusters):
+        st = spike_times[spike_clusters == cid]
+        if len(st) == 0:
+            continue
+        lo = np.searchsorted(st, event_times + win[0])
+        hi = np.searchsorted(st, event_times + win[1])
+        X[:, j] = (hi - lo) / dur
+    return X
+
+
+def analyze_pre_transition_neural(paths: DataPaths, pre: float = 3.0, post: float = 1.5,
+                                  bin_size: float = 0.1, pre_win=(-1.5, 0.0),
+                                  base_win=(-3.0, -2.0)):
+    """
+    Neural population patterns in the window *preceding* behavior transitions.
+
+    Two event classes are extracted from the VAME motif sequence:
+      * grooming entry      - transitions into a grooming-labelled motif
+                              (label == _GROOMING_LABEL, from motif kinematics)
+      * general transition  - all other motif transitions (the contrast class)
+
+    Analyses (everything is computed on the PRE-onset window):
+      * population PETH aligned to each transition type
+      * per-unit pre-onset ramp (pre_win vs base_win firing modulation)
+      * decoding: can the pre-onset population vector tell an upcoming grooming
+        entry from a general transition? (logistic-regression cross-val AUC)
+
+    Outputs under post_analysis/<day>/pre_transition_neural/.
+    """
+    from data_loader import SpikeDataLoader
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.pipeline import make_pipeline
+    from sklearn.model_selection import cross_val_score
+
+    logger.info("Running pre-transition neural pattern analysis...")
+
+    if not paths.kilosort_dir or not Path(paths.kilosort_dir).exists():
+        logger.warning("No spike data; skipping pre-transition neural analysis.")
+        return
+    if not paths.dlc_h5 or not Path(paths.dlc_h5).exists():
+        logger.warning("No DLC data; skipping pre-transition neural analysis.")
+        return
+    disc = _discover_vame_method(paths)
+    if disc is None:
+        logger.warning("No VAME labels; skipping pre-transition neural analysis.")
+        return
+    method, n_clusters = disc
+
+    # --- Load spikes ---
+    spike_loader = SpikeDataLoader(paths.base_path)
+    spike_data = spike_loader.load(paths.kilosort_dir)
+    spike_times = np.asarray(spike_data['spike_times_sec'])
+    spike_clusters = np.asarray(spike_data['spike_clusters'])
+    unique_clusters = np.asarray(spike_data['unique_clusters'])
+    order = np.argsort(spike_times)  # ensure global sort for searchsorted
+    spike_times = spike_times[order]
+    spike_clusters = spike_clusters[order]
+
+    # --- DLC: strobe-clock frame times + posture features ---
+    dlc_loader = DLCDataLoader(paths.base_path)
+    df_dlc = dlc_loader.load(paths.dlc_h5)
+    velocity, velocity_times = dlc_loader.calculate_velocity(df_dlc, strobe_path=paths.strobe_seconds)
+    feats, _ = _compute_per_frame_posture(df_dlc, strobe_path=paths.strobe_seconds)
+
+    # --- VAME labels ---
+    vame_loader = VAMEDataLoader(paths.base_path)
+    vame_data = vame_loader.load(paths.vame_dir, method=method, n_clusters=n_clusters,
+                                 date_str=getattr(paths, 'date_yyyymmdd', None))
+    labels = np.asarray(vame_data['labels'])
+
+    # --- Align everything to a common frame count (start-aligned) ---
+    n = min(len(labels), len(velocity_times), len(feats['speed']))
+    labels = labels[:n]
+    velocity_times = velocity_times[:n]
+    feats = {k: v[:n] for k, v in feats.items()}
+
+    t_min, t_max = spike_times[0] + pre, spike_times[-1] - post
+
+    # --- Grooming onsets from the kinematic detector (stationary COM + rhythmic
+    #     forelimb movement, rearing excluded) ---
+    groom_source = 'kinematic'
+    try:
+        bouts, _pf = detect_grooming_bouts(df_dlc, strobe_path=paths.strobe_seconds)
+        groom_times = bouts['onset_sec'].to_numpy() if len(bouts) else np.array([])
+    except Exception as e:
+        logger.warning(f"Kinematic grooming detection failed ({e}); "
+                       f"falling back to motif-label grooming proxy.")
+        groom_source = 'motif_proxy'
+        mapping, _ = _motif_behavior_mapping(labels, feats)
+        groom_set = {m for m, lab in mapping.items() if lab == _GROOMING_LABEL}
+        trans = np.where(np.diff(labels) != 0)[0]
+        oi = trans + 1
+        is_entry = np.array([(labels[b] in groom_set) and (labels[a] not in groom_set)
+                             for a, b in zip(trans, oi)], dtype=bool)
+        groom_times = velocity_times[oi][is_entry]
+    groom_times = groom_times[(groom_times >= t_min) & (groom_times <= t_max)]
+
+    # --- General behavior transitions = all motif transitions, excluding any within
+    #     +/- 1 s of a grooming onset so the contrast class is clean ---
+    trans_idx = np.where(np.diff(labels) != 0)[0]
+    general_times = velocity_times[trans_idx + 1]
+    general_times = general_times[(general_times >= t_min) & (general_times <= t_max)]
+    if len(groom_times):
+        keep = np.ones(len(general_times), dtype=bool)
+        for gt in groom_times:
+            keep &= np.abs(general_times - gt) > 1.0
+        general_times = general_times[keep]
+
+    # Cap the (much larger) general class for tractable PETH/decoding
+    rng = np.random.default_rng(0)
+    cap = max(500, 4 * len(groom_times)) if len(groom_times) else 500
+    if len(general_times) > cap:
+        general_times = np.sort(rng.choice(general_times, size=cap, replace=False))
+
+    logger.info(f"Grooming onsets ({groom_source}): {len(groom_times)} | "
+                f"general transitions used: {len(general_times)}")
+
+    metrics = {
+        'mouse': paths.mouse_id, 'date': paths.date_str,
+        'genotype': getattr(paths, 'genotype', 'Unknown'),
+        'vame_method': f"{method}-{n_clusters}",
+        'grooming_source': groom_source,
+        'n_units': int(len(unique_clusters)),
+        'n_grooming_onsets': int(len(groom_times)),
+        'n_general_transitions': int(len(general_times)),
+    }
+
+    # --- Population PETHs ---
+    groom_peth, centers = _pop_peth(spike_times, spike_clusters, unique_clusters,
+                                    groom_times, pre, post, bin_size)
+    gen_peth, _ = _pop_peth(spike_times, spike_clusters, unique_clusters,
+                            general_times, pre, post, bin_size)
+
+    # Z-score each unit by its own PETH stats (combined across conditions for a shared scale)
+    combined = np.concatenate([groom_peth, gen_peth], axis=1)
+    mu = combined.mean(axis=1, keepdims=True)
+    sd = combined.std(axis=1, keepdims=True)
+    sd[sd == 0] = 1.0
+    groom_z = (groom_peth - mu) / sd
+    gen_z = (gen_peth - mu) / sd
+
+    # --- Per-unit pre-onset ramp (modulation pre_win vs base_win) ---
+    def _win_mean(peth, win):
+        m = (centers >= win[0]) & (centers < win[1])
+        return peth[:, m].mean(axis=1) if m.any() else np.full(peth.shape[0], np.nan)
+
+    def _ramp(peth):
+        pre_fr = _win_mean(peth, pre_win)
+        base_fr = _win_mean(peth, base_win)
+        denom = pre_fr + base_fr
+        with np.errstate(invalid='ignore', divide='ignore'):
+            ramp = (pre_fr - base_fr) / denom
+        return np.where(np.isfinite(denom) & (denom > 0), ramp, 0.0)
+
+    groom_ramp = _ramp(groom_peth) if len(groom_times) else np.array([])
+    gen_ramp = _ramp(gen_peth) if len(general_times) else np.array([])
+    if len(groom_ramp):
+        metrics['groom_pre_ramp_mean'] = float(np.nanmean(groom_ramp))
+        metrics['groom_pre_ramp_abs_mean'] = float(np.nanmean(np.abs(groom_ramp)))
+        metrics['groom_frac_units_pre_modulated'] = float(np.nanmean(np.abs(groom_ramp) > 0.1))
+    if len(gen_ramp):
+        metrics['general_pre_ramp_mean'] = float(np.nanmean(gen_ramp))
+        metrics['general_pre_ramp_abs_mean'] = float(np.nanmean(np.abs(gen_ramp)))
+
+    # --- Pre-window decoding: grooming entry vs general transition ---
+    auc = np.nan
+    if len(groom_times) >= 10 and len(general_times) >= 10:
+        n_bal = min(len(groom_times), len(general_times))
+        g_sel = groom_times if len(groom_times) == n_bal else np.sort(
+            rng.choice(groom_times, n_bal, replace=False))
+        x_sel = general_times if len(general_times) == n_bal else np.sort(
+            rng.choice(general_times, n_bal, replace=False))
+        Xg = _pre_window_pop_vectors(spike_times, spike_clusters, unique_clusters, g_sel, pre_win)
+        Xx = _pre_window_pop_vectors(spike_times, spike_clusters, unique_clusters, x_sel, pre_win)
+        X = np.vstack([Xg, Xx])
+        y = np.concatenate([np.ones(len(Xg)), np.zeros(len(Xx))])
+        try:
+            clf = make_pipeline(StandardScaler(),
+                                LogisticRegression(class_weight='balanced', max_iter=500))
+            scores = cross_val_score(clf, X, y, cv=5, scoring='roc_auc')
+            auc = float(np.mean(scores))
+            metrics['pre_window_decoding_auc'] = auc
+            metrics['pre_window_decoding_auc_sem'] = float(np.std(scores) / np.sqrt(len(scores)))
+        except Exception as e:
+            logger.warning(f"Pre-window decoding failed: {e}")
+    else:
+        logger.info("Too few grooming entries for pre-window decoding (need >=10).")
+
+    # --- Save CSV ---
+    out_dir = _session_post_analysis_root(paths) / "pre_transition_neural"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_file = out_dir / "pre_transition_neural_summary.csv"
+    _upsert_summary_row(csv_file, metrics)
+
+    # --- Dashboard ---
+    try:
+        _plot_pre_transition_neural(paths, out_dir, centers, groom_z, gen_z,
+                                    groom_ramp, gen_ramp, pre_win, auc, metrics)
+    except Exception as e:
+        logger.warning(f"Pre-transition neural plot failed: {e}")
+
+    logger.info(f"Pre-transition neural analysis complete. Saved to {csv_file}")
+    if np.isfinite(auc):
+        logger.info(f"  Pre-onset population decoding (groom vs general): AUC={auc:.3f}")
+    return metrics
+
+
+def _plot_pre_transition_neural(paths, out_dir, centers, groom_z, gen_z,
+                                groom_ramp, gen_ramp, pre_win, auc, metrics):
+    fig = plt.figure(figsize=(20, 12))
+    fig.suptitle(
+        f"Neural patterns BEFORE behavior transitions | {paths.mouse_id} | {paths.date_str}\n"
+        f"grooming entry (n={metrics['n_grooming_onsets']}) vs general transition "
+        f"(n={metrics['n_general_transitions']})",
+        fontsize=16, fontweight='bold', y=0.98)
+    gs = GridSpec(2, 3, figure=fig, hspace=0.35, wspace=0.35)
+
+    # Sort units by pre-onset activity in the grooming condition
+    pre_mask = (centers >= pre_win[0]) & (centers < pre_win[1])
+    sort_key = groom_z[:, pre_mask].mean(axis=1) if groom_z.shape[1] else np.zeros(groom_z.shape[0])
+    order = np.argsort(sort_key)
+    vlim = 2.5
+
+    # 1. Grooming-entry PETH heatmap
+    ax1 = fig.add_subplot(gs[0, 0])
+    im1 = ax1.imshow(groom_z[order], aspect='auto', cmap='coolwarm', vmin=-vlim, vmax=vlim,
+                     extent=[centers[0], centers[-1], 0, groom_z.shape[0]])
+    ax1.axvline(0, color='k', ls='--', lw=1)
+    ax1.axvspan(pre_win[0], pre_win[1], color='k', alpha=0.08)
+    ax1.set_title("Grooming entry — population PETH (z)")
+    ax1.set_xlabel("Time from transition (s)")
+    ax1.set_ylabel("Unit (sorted by pre activity)")
+    fig.colorbar(im1, ax=ax1, label='z')
+
+    # 2. General-transition PETH heatmap (same unit order)
+    ax2 = fig.add_subplot(gs[0, 1])
+    im2 = ax2.imshow(gen_z[order], aspect='auto', cmap='coolwarm', vmin=-vlim, vmax=vlim,
+                     extent=[centers[0], centers[-1], 0, gen_z.shape[0]])
+    ax2.axvline(0, color='k', ls='--', lw=1)
+    ax2.axvspan(pre_win[0], pre_win[1], color='k', alpha=0.08)
+    ax2.set_title("General transition — population PETH (z)")
+    ax2.set_xlabel("Time from transition (s)")
+    ax2.set_ylabel("Unit (same order)")
+    fig.colorbar(im2, ax=ax2, label='z')
+
+    # 3. Mean population trace (+/- SEM across units)
+    ax3 = fig.add_subplot(gs[0, 2])
+    for z, color, lab in [(groom_z, 'crimson', 'Grooming entry'),
+                          (gen_z, 'steelblue', 'General transition')]:
+        if z.shape[0] == 0:
+            continue
+        m = z.mean(axis=0)
+        sem = z.std(axis=0) / np.sqrt(max(1, z.shape[0]))
+        ax3.plot(centers, m, color=color, label=lab)
+        ax3.fill_between(centers, m - sem, m + sem, color=color, alpha=0.2)
+    ax3.axvline(0, color='k', ls='--', lw=1)
+    ax3.axvspan(pre_win[0], pre_win[1], color='k', alpha=0.08, label='pre window')
+    ax3.set_xlabel("Time from transition (s)")
+    ax3.set_ylabel("Mean population activity (z)")
+    ax3.set_title("Population average")
+    ax3.legend(fontsize=9)
+
+    # 4. Per-unit pre-onset ramp distribution
+    ax4 = fig.add_subplot(gs[1, 0])
+    if len(groom_ramp):
+        ax4.hist(groom_ramp, bins=20, color='crimson', alpha=0.6, density=True, label='Grooming')
+    if len(gen_ramp):
+        ax4.hist(gen_ramp, bins=20, color='steelblue', alpha=0.6, density=True, label='General')
+    ax4.axvline(0, color='k', ls='--', lw=1)
+    ax4.set_xlabel("Pre-onset ramp index  (pre − base)/(pre + base)")
+    ax4.set_ylabel("Density")
+    ax4.set_title("Pre-onset firing modulation per unit")
+    ax4.legend(fontsize=9)
+
+    # 5. Pre-onset ramp: grooming vs general per unit (scatter)
+    ax5 = fig.add_subplot(gs[1, 1])
+    if len(groom_ramp) and len(gen_ramp) and len(groom_ramp) == len(gen_ramp):
+        ax5.scatter(gen_ramp, groom_ramp, s=18, alpha=0.6, color='purple', edgecolor='k', lw=0.3)
+        lim = np.nanmax(np.abs(np.concatenate([groom_ramp, gen_ramp]))) * 1.1
+        lim = lim if np.isfinite(lim) and lim > 0 else 1.0
+        ax5.plot([-lim, lim], [-lim, lim], 'k--', alpha=0.5)
+        ax5.set_xlim(-lim, lim)
+        ax5.set_ylim(-lim, lim)
+        ax5.set_xlabel("General transition ramp")
+        ax5.set_ylabel("Grooming entry ramp")
+        ax5.set_title("Per-unit pre-onset ramp")
+    else:
+        ax5.axis('off')
+
+    # 6. Decoding + summary text
+    ax6 = fig.add_subplot(gs[1, 2])
+    ax6.axis('off')
+    ax6.set_title("Pre-onset population decoding", fontweight='bold')
+    lines = [
+        f"Decoding grooming-entry vs general",
+        f"from the pre-onset window {pre_win} s:",
+        "",
+        f"  cross-val AUC = {auc:.3f}" if np.isfinite(auc) else "  AUC = n/a (too few events)",
+        f"  (chance = 0.50)",
+        "",
+        f"Grooming source: {metrics.get('grooming_source', 'n/a')}",
+        f"Units: {metrics['n_units']}",
+        f"Grooming entries: {metrics['n_grooming_onsets']}",
+        f"General transitions: {metrics['n_general_transitions']}",
+        "",
+        f"Groom pre-ramp (mean): {metrics.get('groom_pre_ramp_mean', float('nan')):.3f}",
+        f"General pre-ramp (mean): {metrics.get('general_pre_ramp_mean', float('nan')):.3f}",
+    ]
+    ax6.text(0.0, 0.95, "\n".join(lines), va='top', ha='left',
+             family='monospace', fontsize=11, transform=ax6.transAxes)
+    if np.isfinite(auc):
+        ax6.barh([0], [auc], color='seagreen', alpha=0.8, height=0.3)
+        ax6.axvline(0.5, color='gray', ls='--')
+        ax6.set_xlim(0, 1)
+        ax6.set_ylim(-3, 1)
+        ax6.set_yticks([])
+        ax6.text(0.5, -1.4, "AUC", ha='center', fontsize=9, transform=ax6.transData)
+
+    out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_pre_transition_neural.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+# =====================================================================================
+# Kinematic grooming detector
+#   grooming = stationary body centroid + rhythmic forelimb (RF/LF) movement while
+#   the hindlimbs stay planted, explicitly excluding rearing (body foreshortening).
+# =====================================================================================
+
+def detect_grooming_bouts(df_dlc: pd.DataFrame, strobe_path=None, px_per_cm: float = 30.0,
+                          video_fs: float = 60.0, com_speed_thr: float = 1.5,
+                          rhythm_band=(3.0, 10.0), score_thr: float = 0.30,
+                          gap_sec: float = 0.3, min_dur_sec: float = 0.8,
+                          rear_len_frac: float = 0.55):
+    """
+    Detect grooming bouts from DLC keypoints.
+
+    A continuous per-frame grooming *score* (geometric mean of graded sub-scores,
+    gated by a hard not-rearing flag) is thresholded, gap-bridged and filtered by
+    minimum duration. Sub-scores:
+      * stationary  - low body-centroid speed (grooming happens in place)
+      * rhythmic    - 3-10 Hz band power fraction of the forepaw<->snout distance
+                      (rhythmic stroking during face/body grooming)
+      * fore-dom    - forelimb motion dominates hindlimb motion (RF/LF move while
+                      RH/LH stay planted) -> separates grooming from locomotor gait
+      * fore-active - forepaws are actually moving (not frozen immobility)
+    Rearing is excluded by requiring the snout-tail body length to stay above
+    `rear_len_frac` x its session median (a full rear foreshortens the 2D body axis).
+
+    Returns
+    -------
+    bouts : pd.DataFrame  columns [onset_frame, offset_frame, onset_sec, offset_sec,
+                                   duration_sec, peak_score, mean_com_speed, mean_rhythm]
+    perframe : dict        per-frame signals (score, com_speed, rhythm, fore_dom, is_grooming, times)
+    """
+    scorer = df_dlc.columns.get_level_values(0).unique()[0]
+    available = set(df_dlc.columns.get_level_values(1).unique())
+    needed = ['Snout', 'RF', 'LF', 'RH', 'LH', 'Tail']
+    if not all(p in available for p in needed):
+        raise ValueError(f"Grooming detector needs {needed}; have {sorted(available)}")
+
+    def _pt(part):
+        x = df_dlc[(scorer, part, 'x')].copy()
+        y = df_dlc[(scorer, part, 'y')].copy()
+        bad = df_dlc[(scorer, part, 'likelihood')] < 0.8
+        x[bad], y[bad] = np.nan, np.nan
+        x = x.interpolate().ffill().bfill().values / px_per_cm
+        y = y.interpolate().ffill().bfill().values / px_per_cm
+        return np.c_[x, y]
+
+    P = {p: _pt(p) for p in needed}
+    N = len(P['Snout'])
+    fps = float(video_fs)
+
+    centroid = np.mean([P[p] for p in needed], axis=0)
+    csm = gaussian_filter1d(centroid, sigma=2, axis=0)
+    com_speed = np.r_[0, np.linalg.norm(np.diff(csm, axis=0), axis=1) * fps]
+
+    axis = P['Snout'] - P['Tail']
+    body_len = np.linalg.norm(axis, axis=1)
+    bl_med = np.median(body_len)
+    theta = np.arctan2(axis[:, 1], axis[:, 0])
+
+    def _ego_speed(part):
+        rel = P[part] - centroid
+        c, s = np.cos(-theta), np.sin(-theta)
+        e = np.c_[c * rel[:, 0] - s * rel[:, 1], s * rel[:, 0] + c * rel[:, 1]]
+        e = gaussian_filter1d(e, sigma=1, axis=0)
+        return np.r_[0, np.linalg.norm(np.diff(e, axis=0), axis=1) * fps]
+
+    fore = _ego_speed('RF') + _ego_speed('LF')
+    hind = _ego_speed('RH') + _ego_speed('LH')
+    fore_dom = fore / (fore + hind + 1e-6)
+
+    # Rhythmicity: band-power fraction of the forepaw<->snout distance
+    carrier = (np.linalg.norm(P['RF'] - P['Snout'], axis=1) +
+               np.linalg.norm(P['LF'] - P['Snout'], axis=1))
+    win = int(round(fps))  # ~1 s window
+    rhythm = np.zeros(N)
+    step = max(1, win // 10)
+    lo, hi = rhythm_band
+    for i in range(0, max(1, N - win), step):
+        seg = carrier[i:i + win] - np.mean(carrier[i:i + win])
+        f, pxx = welch(seg, fs=fps, nperseg=win)
+        tot = pxx.sum() + 1e-12
+        rhythm[i:i + step] = pxx[(f >= lo) & (f <= hi)].sum() / tot
+
+    s_stat = np.clip(1 - com_speed / com_speed_thr, 0, 1)
+    s_rhythm = np.clip((rhythm - 0.15) / (0.50 - 0.15), 0, 1)
+    s_foredom = np.clip((fore_dom - 0.5) / (0.8 - 0.5), 0, 1)
+    s_foreact = np.clip((fore - 2.0) / (8.0 - 2.0), 0, 1)
+    not_rear = (body_len > rear_len_frac * bl_med).astype(float)
+
+    eps = 1e-3
+    score = np.exp(np.mean(np.log(np.c_[s_stat, s_rhythm, s_foredom, s_foreact] + eps), axis=1))
+    score = gaussian_filter1d(score * not_rear, sigma=0.2 * fps)
+
+    # Frame -> seconds (strobe clock preferred so it matches generate_video_snippet.py)
+    times = None
+    if strobe_path is not None and Path(strobe_path).exists():
+        st = np.load(strobe_path, mmap_mode='r').flatten()
+        if abs(len(st) - N) < 10:
+            times = np.asarray(st[:min(len(st), N)], dtype=float)
+    if times is None:
+        times = np.arange(N) / fps
+    M = len(times)
+
+    mask = score[:M] > score_thr
+    d = np.diff(mask.astype(int))
+    on = list(np.where(d == 1)[0] + 1)
+    off = list(np.where(d == -1)[0] + 1)
+    if mask[0]:
+        on = [0] + on
+    if mask[-1]:
+        off = off + [M]
+
+    merged = []
+    for s, e in zip(on, off):
+        if merged and (s - merged[-1][1]) <= gap_sec * fps:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+
+    rows = []
+    is_groom = np.zeros(M, dtype=bool)
+    for s, e in merged:
+        if (e - s) < min_dur_sec * fps:
+            continue
+        e = min(e, M - 1)
+        is_groom[s:e] = True
+        rows.append({
+            'onset_frame': int(s), 'offset_frame': int(e),
+            'onset_sec': float(times[s]), 'offset_sec': float(times[e]),
+            'duration_sec': float(times[e] - times[s]),
+            'peak_score': float(np.max(score[s:e])),
+            'mean_com_speed': float(np.mean(com_speed[s:e])),
+            'mean_rhythm': float(np.mean(rhythm[s:e])),
+        })
+
+    bouts = pd.DataFrame(rows, columns=['onset_frame', 'offset_frame', 'onset_sec',
+                                        'offset_sec', 'duration_sec', 'peak_score',
+                                        'mean_com_speed', 'mean_rhythm'])
+    perframe = {'score': score[:M], 'com_speed': com_speed[:M], 'rhythm': rhythm[:M],
+                'fore_dom': fore_dom[:M], 'body_len': body_len[:M], 'bl_med': bl_med,
+                'is_grooming': is_groom, 'times': times, 'fps': fps}
+    return bouts, perframe
+
+
+def analyze_grooming_kinematics(paths: DataPaths):
+    """
+    Detect grooming bouts kinematically and write a bout table + diagnostic figure,
+    plus ready-to-run generate_video_snippet.py commands for the strongest bouts.
+
+    Outputs under post_analysis/<day>/grooming/:
+      * grooming_bouts.csv            - all bouts (onset/offset in frames and seconds)
+      * <mouse>_<date>_grooming.png   - diagnostic dashboard
+      * <mouse>_<date>_snippet_cmds.txt - copy-paste video-snippet commands
+    """
+    logger.info("Running kinematic grooming detection...")
+    if not paths.dlc_h5 or not Path(paths.dlc_h5).exists():
+        logger.warning("No DLC file; skipping grooming detection.")
+        return
+
+    dlc_loader = DLCDataLoader(paths.base_path)
+    df_dlc = dlc_loader.load(paths.dlc_h5)
+    bouts, pf = detect_grooming_bouts(df_dlc, strobe_path=paths.strobe_seconds)
+
+    out_dir = _session_post_analysis_root(paths) / "grooming"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bouts.insert(0, 'mouse', paths.mouse_id)
+    bouts.insert(1, 'date', paths.date_str)
+    bouts.insert(2, 'genotype', getattr(paths, 'genotype', 'Unknown'))
+    csv_file = out_dir / "grooming_bouts.csv"
+    bouts.to_csv(csv_file, index=False)
+
+    total_groom = float(pf['is_grooming'].sum() / pf['fps'])
+    session_dur = float(len(pf['times']) / pf['fps'])
+    logger.info(f"Grooming: {len(bouts)} bouts (>=0.8s), {total_groom:.1f}s total "
+                f"({100*total_groom/max(session_dur,1):.2f}% of {session_dur/60:.1f} min)")
+
+    # --- Session-level summary row (used by the WT-vs-KO comparison) ---
+    summary = {
+        'mouse': paths.mouse_id, 'date': paths.date_str,
+        'genotype': getattr(paths, 'genotype', 'Unknown'),
+        'session_dur_min': session_dur / 60.0,
+        'n_bouts': int(len(bouts)),
+        'total_groom_s': total_groom,
+        'groom_fraction_pct': 100.0 * total_groom / max(session_dur, 1),
+        'bout_rate_per_min': len(bouts) / max(session_dur / 60.0, 1e-9),
+        'mean_bout_s': float(bouts['duration_sec'].mean()) if len(bouts) else 0.0,
+        'median_bout_s': float(bouts['duration_sec'].median()) if len(bouts) else 0.0,
+    }
+    _upsert_summary_row(out_dir / "grooming_session_summary.csv", summary)
+
+    # --- Suggested video-snippet commands for the strongest bouts ---
+    bp = str(paths.base_path)
+    top = bouts.sort_values('duration_sec', ascending=False).head(8)
+    cmd_lines = [
+        f"# Grooming snippets for {paths.mouse_id} {paths.date_str} "
+        f"({len(bouts)} bouts, {total_groom:.1f}s total)",
+        "# Each clip is padded 2 s before / after the bout.",
+        "",
+    ]
+    for i, (_, b) in enumerate(top.iterrows()):
+        start = max(0.0, b['onset_sec'] - 2.0)
+        dur = b['duration_sec'] + 4.0
+        out = f"groom_{paths.mouse_id}_{paths.date_str}_{i:02d}.mp4"
+        cmd_lines.append(
+            f"python generate_video_snippet.py --mouse {paths.mouse_id} "
+            f"--day {paths.date_str} --base-path \"{bp}\" "
+            f"--start-time {start:.1f} --duration {dur:.1f} --output {out}"
+        )
+    cmd_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_snippet_cmds.txt"
+    cmd_file.write_text("\n".join(cmd_lines) + "\n")
+
+    # --- Diagnostic figure ---
+    try:
+        _plot_grooming(paths, out_dir, bouts, pf)
+    except Exception as e:
+        logger.warning(f"Grooming plot failed: {e}")
+
+    logger.info(f"Grooming detection complete. Bouts -> {csv_file}")
+    logger.info(f"Video-snippet commands -> {cmd_file}")
+    return bouts
+
+
+def _plot_grooming(paths, out_dir, bouts, pf):
+    times, score, fps = pf['times'], pf['score'], pf['fps']
+    fig = plt.figure(figsize=(20, 11))
+    fig.suptitle(f"Kinematic grooming detection | {paths.mouse_id} | {paths.date_str} "
+                 f"({len(bouts)} bouts)", fontsize=16, fontweight='bold', y=0.98)
+    gs = GridSpec(2, 3, figure=fig, hspace=0.3, wspace=0.3)
+
+    # 1. Score trace around the longest bout, with sub-signals
+    ax1 = fig.add_subplot(gs[0, :2])
+    if len(bouts):
+        b = bouts.sort_values('duration_sec', ascending=False).iloc[0]
+        c = 0.5 * (b['onset_frame'] + b['offset_frame'])
+        half = int(8 * fps)
+        lo = max(0, int(c) - half)
+        hi = min(len(score), int(c) + half)
+        t = times[lo:hi]
+        ax1.plot(t, score[lo:hi], color='purple', label='grooming score')
+        ax1.plot(t, pf['com_speed'][lo:hi] / 10.0, color='steelblue', alpha=0.6,
+                 label='COM speed /10 (cm/s)')
+        ax1.plot(t, pf['rhythm'][lo:hi], color='orange', alpha=0.7, label='rhythm frac')
+        ax1.axhline(0.30, color='red', ls='--', alpha=0.6, label='threshold')
+        for _, bb in bouts.iterrows():
+            if bb['offset_sec'] >= t[0] and bb['onset_sec'] <= t[-1]:
+                ax1.axvspan(bb['onset_sec'], bb['offset_sec'], color='green', alpha=0.15)
+        ax1.set_xlabel("Time (s)")
+        ax1.set_title("Grooming score around longest bout (green = detected bouts)")
+        ax1.legend(fontsize=8, loc='upper right')
+    else:
+        ax1.text(0.5, 0.5, "No grooming bouts detected", ha='center', va='center',
+                 transform=ax1.transAxes)
+
+    # 2. Score distribution
+    ax2 = fig.add_subplot(gs[0, 2])
+    ax2.hist(score, bins=60, color='purple', alpha=0.7)
+    ax2.axvline(0.30, color='red', ls='--', label='threshold')
+    ax2.set_yscale('log')
+    ax2.set_xlabel("Grooming score")
+    ax2.set_ylabel("Frames (log)")
+    ax2.set_title("Score distribution")
+    ax2.legend(fontsize=8)
+
+    # 3. Bout duration histogram
+    ax3 = fig.add_subplot(gs[1, 0])
+    if len(bouts):
+        ax3.hist(bouts['duration_sec'], bins=20, color='green', alpha=0.7)
+    ax3.set_xlabel("Bout duration (s)")
+    ax3.set_ylabel("Count")
+    ax3.set_title(f"Bout durations (n={len(bouts)})")
+
+    # 4. COM speed vs forelimb dominance, grooming highlighted
+    ax4 = fig.add_subplot(gs[1, 1])
+    sub = slice(None, None, 5)
+    ax4.scatter(pf['com_speed'][sub], pf['fore_dom'][sub], s=2, color='lightgray', alpha=0.4)
+    g = pf['is_grooming'][sub]
+    ax4.scatter(pf['com_speed'][sub][g], pf['fore_dom'][sub][g], s=4, color='green', alpha=0.6)
+    ax4.axvline(1.5, color='red', ls='--', alpha=0.5)
+    ax4.set_xlim(0, 15)
+    ax4.set_xlabel("COM speed (cm/s)")
+    ax4.set_ylabel("Forelimb dominance")
+    ax4.set_title("Grooming (green) is slow + forelimb-dominated")
+
+    # 5. Summary text
+    ax5 = fig.add_subplot(gs[1, 2])
+    ax5.axis('off')
+    total_groom = float(pf['is_grooming'].sum() / fps)
+    session_dur = float(len(times) / fps)
+    lines = [
+        f"Session: {paths.mouse_id}  {paths.date_str}",
+        f"Genotype: {getattr(paths, 'genotype', 'Unknown')}",
+        f"Duration: {session_dur/60:.1f} min",
+        "",
+        f"Grooming bouts (>=0.8s): {len(bouts)}",
+        f"Total grooming: {total_groom:.1f} s "
+        f"({100*total_groom/max(session_dur,1):.2f}%)",
+    ]
+    if len(bouts):
+        lines += [
+            f"Mean bout: {bouts['duration_sec'].mean():.2f} s",
+            f"Longest bout: {bouts['duration_sec'].max():.2f} s",
+            "",
+            "Top bouts (onset s | dur s):",
+        ]
+        for _, b in bouts.sort_values('duration_sec', ascending=False).head(6).iterrows():
+            lines.append(f"  {b['onset_sec']:7.1f}  |  {b['duration_sec']:.2f}")
+    ax5.text(0.0, 0.98, "\n".join(lines), va='top', ha='left',
+             family='monospace', fontsize=11, transform=ax5.transAxes)
+
+    out_file = out_dir / f"{paths.mouse_id}_{paths.date_str}_grooming.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _parse_session_date(d):
+    """Robustly parse a session date that may be ISO ('2026-01-07'), MMDDYYYY, or an
+    int-cast MMDDYYYY with a dropped leading zero ('1072026')."""
+    from datetime import datetime
+    s = str(d).strip()
+    if '-' in s:
+        try:
+            return datetime.strptime(s, "%Y-%m-%d")
+        except ValueError:
+            pass
+    digits = ''.join(ch for ch in s if ch.isdigit())
+    if len(digits) in (7, 8):
+        try:
+            return datetime.strptime(digits.zfill(8), "%m%d%Y")
+        except ValueError:
+            pass
+    if len(digits) == 8:
+        try:
+            return datetime.strptime(digits, "%Y%m%d")
+        except ValueError:
+            pass
+    return None
+
+
+def _collect_post_analysis_csvs(root: Path, subdir: str, name: str):
+    """Gather a named per-session CSV from post_analysis/<day>/<subdir>/ across all
+    sibling DemoData_* directories reachable from `root`."""
+    frames, seen = [], set()
+    search_roots = {root}
+    if root.parent:
+        search_roots.add(root.parent)
+    for sr in search_roots:
+        for f in sr.glob(f"**/post_analysis/*/{subdir}/{name}"):
+            if f in seen:
+                continue
+            seen.add(f)
+            try:
+                frames.append(pd.read_csv(f))
+            except Exception as exc:
+                logger.warning(f"Could not read {f}: {exc}")
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _per_mouse_day_average(summary: pd.DataFrame, metric_cols, day_start: int, day_end: int):
+    """Average metrics over each mouse's chronological day_start..day_end sessions."""
+    s = summary.copy()
+    s['_dt'] = s['date'].map(_parse_session_date)
+    s = s.sort_values(['mouse', '_dt'])
+    s['day_idx'] = s.groupby('mouse').cumcount() + 1
+    sel = s[(s['day_idx'] >= day_start) & (s['day_idx'] <= day_end)]
+    return (sel.groupby(['genotype', 'mouse'])[list(metric_cols)]
+            .mean().reset_index())
+
+
+def _collect_grooming_csvs(root: Path, name: str):
+    """Gather grooming CSVs across all sessions under sibling DemoData_* dirs."""
+    frames = []
+    search_roots = {root}
+    if root.parent:
+        search_roots.add(root.parent)
+    seen = set()
+    for sr in search_roots:
+        for f in sr.glob(f"**/post_analysis/*/grooming/{name}"):
+            if f in seen:
+                continue
+            seen.add(f)
+            try:
+                frames.append(pd.read_csv(f))
+            except Exception as exc:
+                logger.warning(f"Could not read {f}: {exc}")
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def analyze_grooming_genotype_comparison(paths: DataPaths):
+    """
+    Pool per-session grooming summaries across all mice and compare WT vs KO.
+
+    Scans every DemoData_*/post_analysis/<day>/grooming/ folder reachable from the
+    session base path, then plots genotype comparisons (grooming fraction, bout rate,
+    bout duration) with Mann-Whitney U tests.
+    """
+    logger.info("Building WT-vs-KO grooming comparison...")
+    root = Path(paths.base_path)
+    summary = _collect_grooming_csvs(root, "grooming_session_summary.csv")
+    bouts = _collect_grooming_csvs(root, "grooming_bouts.csv")
+    if summary.empty:
+        logger.warning("No grooming_session_summary.csv files found; run 'grooming' first.")
+        return
+
+    # De-duplicate sessions (a session may be reachable via two search roots)
+    summary = summary.drop_duplicates(subset=['mouse', 'date'], keep='last')
+    summary['genotype'] = summary['genotype'].fillna('Unknown').astype(str)
+    order = ['WT', 'KO']
+    present = [g for g in order if g in summary['genotype'].unique()]
+    if len(present) < 2:
+        logger.warning(f"Need both WT and KO sessions; found {summary['genotype'].unique()}.")
+        return
+
+    colors = {'WT': 'steelblue', 'KO': 'crimson'}
+    metrics_to_plot = [
+        ('groom_fraction_pct', 'Grooming time (% of session)'),
+        ('bout_rate_per_min', 'Grooming bouts / min'),
+        ('mean_bout_s', 'Mean bout duration (s)'),
+        ('total_groom_s', 'Total grooming time (s)'),
+    ]
+
+    out_dir = root / "post_analysis" / "grooming_comparison"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    fig = plt.figure(figsize=(20, 11))
+    fig.suptitle("Grooming: WT vs KO", fontsize=18, fontweight='bold', y=0.98)
+    gs = GridSpec(2, 3, figure=fig, hspace=0.35, wspace=0.3)
+
+    stats_lines = ["Mann-Whitney U (WT vs KO), per-session:", ""]
+    for i, (col, label) in enumerate(metrics_to_plot):
+        ax = fig.add_subplot(gs[i // 2, i % 2])
+        groups = {g: summary.loc[summary['genotype'] == g, col].dropna().to_numpy()
+                  for g in present}
+        for j, g in enumerate(present):
+            vals = groups[g]
+            jitter = (np.random.default_rng(j).random(len(vals)) - 0.5) * 0.15
+            ax.scatter(np.full(len(vals), j) + jitter, vals, color=colors.get(g, 'gray'),
+                       alpha=0.8, s=55, edgecolor='k', lw=0.4, zorder=3)
+            if len(vals):
+                ax.bar(j, np.mean(vals), width=0.5, color=colors.get(g, 'gray'),
+                       alpha=0.25, zorder=1)
+                ax.errorbar(j, np.mean(vals),
+                            yerr=np.std(vals) / np.sqrt(len(vals)) if len(vals) > 1 else 0,
+                            color='k', capsize=5, zorder=2)
+        ax.set_xticks(range(len(present)))
+        ax.set_xticklabels([f"{g}\n(n={len(groups[g])})" for g in present])
+        ax.set_ylabel(label)
+        ax.set_title(label)
+        # stats
+        if all(len(groups[g]) >= 2 for g in present[:2]):
+            try:
+                u, p = scipy.stats.mannwhitneyu(groups[present[0]], groups[present[1]],
+                                                alternative='two-sided')
+                stats_lines.append(f"{label}: U={u:.0f}, p={p:.4f}")
+                ax.text(0.5, 0.96, f"p={p:.3f}", transform=ax.transAxes,
+                        ha='center', va='top', fontsize=11,
+                        fontweight='bold' if p < 0.05 else 'normal')
+            except Exception:
+                pass
+
+    # Pooled bout-duration ECDF
+    ax_ecdf = fig.add_subplot(gs[1, 2])
+    if not bouts.empty and 'genotype' in bouts.columns:
+        for g in present:
+            d = np.sort(bouts.loc[bouts['genotype'] == g, 'duration_sec'].dropna().to_numpy())
+            if len(d):
+                ax_ecdf.plot(d, np.arange(1, len(d) + 1) / len(d),
+                             color=colors.get(g, 'gray'), lw=2, label=f"{g} (n={len(d)})")
+        ax_ecdf.set_xlabel("Bout duration (s)")
+        ax_ecdf.set_ylabel("Cumulative fraction")
+        ax_ecdf.set_title("Pooled bout-duration ECDF")
+        ax_ecdf.legend(fontsize=9)
+        ax_ecdf.set_xlim(0, np.nanpercentile(bouts['duration_sec'], 98))
+
+    # Stats text panel
+    ax_txt = fig.add_subplot(gs[0, 2])
+    ax_txt.axis('off')
+    by_mouse = (summary.groupby(['genotype', 'mouse'])
+                .agg(n_sessions=('date', 'nunique'),
+                     groom_pct=('groom_fraction_pct', 'mean'))
+                .reset_index())
+    stats_lines += ["", "Per-mouse mean grooming %:"]
+    for _, r in by_mouse.iterrows():
+        stats_lines.append(f"  {r['genotype']:3} {r['mouse']}: "
+                           f"{r['groom_pct']:.2f}%  ({r['n_sessions']} sessions)")
+    ax_txt.text(0.0, 0.98, "\n".join(stats_lines), va='top', ha='left',
+                family='monospace', fontsize=11, transform=ax_txt.transAxes)
+
+    out_file = out_dir / "grooming_WT_vs_KO.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    summary.sort_values(['genotype', 'mouse', 'date']).to_csv(
+        out_dir / "grooming_all_sessions.csv", index=False)
+    logger.info(f"Grooming WT-vs-KO comparison saved to {out_file}")
+    return summary
+
+
+def analyze_grooming_per_mouse_comparison(paths: DataPaths, day_start: int = 3, day_end: int = 5):
+    """
+    One data point per mouse: average grooming metrics over each mouse's
+    day_start..day_end sessions (chronological, 1-indexed; default days 3-5),
+    then plot WT vs KO. No statistics (n = mice).
+    """
+    logger.info(f"Building per-mouse grooming comparison (days {day_start}-{day_end})...")
+    root = Path(paths.base_path)
+    summary = _collect_grooming_csvs(root, "grooming_session_summary.csv")
+    if summary.empty:
+        logger.warning("No grooming_session_summary.csv files found; run 'grooming' first.")
+        return
+    summary = summary.drop_duplicates(subset=['mouse', 'date'], keep='last')
+    summary['genotype'] = summary['genotype'].fillna('Unknown').astype(str)
+
+    # Chronological day index per mouse
+    summary['_dt'] = summary['date'].map(_parse_session_date)
+    summary = summary.sort_values(['mouse', '_dt'])
+    summary['day_idx'] = summary.groupby('mouse').cumcount() + 1  # 1-indexed
+
+    sel = summary[(summary['day_idx'] >= day_start) & (summary['day_idx'] <= day_end)]
+    if sel.empty:
+        logger.warning(f"No sessions in day range {day_start}-{day_end}.")
+        return
+
+    metric_cols = ['groom_fraction_pct', 'bout_rate_per_min', 'mean_bout_s', 'total_groom_s']
+    per_mouse = (sel.groupby(['genotype', 'mouse'])
+                 .agg(n_days=('day_idx', 'nunique'),
+                      **{c: (c, 'mean') for c in metric_cols})
+                 .reset_index())
+
+    out_dir = root / "post_analysis" / "grooming_comparison"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_mouse.sort_values(['genotype', 'mouse']).to_csv(
+        out_dir / f"grooming_per_mouse_days{day_start}-{day_end}.csv", index=False)
+
+    order = [g for g in ['WT', 'KO'] if g in per_mouse['genotype'].unique()]
+    colors = {'WT': 'steelblue', 'KO': 'crimson'}
+    labels = {
+        'groom_fraction_pct': 'Grooming time (% of session)',
+        'bout_rate_per_min': 'Grooming bouts / min',
+        'mean_bout_s': 'Mean bout duration (s)',
+        'total_groom_s': 'Total grooming time (s)',
+    }
+
+    fig, axes = plt.subplots(1, len(metric_cols), figsize=(5 * len(metric_cols), 5.5))
+    fig.suptitle(f"Grooming WT vs KO — one point per mouse (mean of days {day_start}-{day_end})",
+                 fontsize=15, fontweight='bold', y=1.02)
+    for ax, col in zip(np.atleast_1d(axes), metric_cols):
+        for gi, g in enumerate(order):
+            sub = per_mouse[per_mouse['genotype'] == g]
+            vals = sub[col].to_numpy()
+            jit = (np.random.default_rng(gi).random(len(vals)) - 0.5) * 0.12
+            ax.scatter(np.full(len(vals), gi) + jit, vals, s=140,
+                       color=colors.get(g, 'gray'), edgecolor='k', lw=0.8, zorder=3)
+            for mouse_id, v, j in zip(sub['mouse'], vals, jit):
+                ax.annotate(str(mouse_id), (gi + j, v), fontsize=8,
+                            xytext=(7, 0), textcoords='offset points', va='center')
+            if len(vals):  # group mean line
+                ax.hlines(np.mean(vals), gi - 0.25, gi + 0.25, color='k', lw=2, zorder=2)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels([f"{g}\n(n={ (per_mouse['genotype']==g).sum() } mice)" for g in order])
+        ax.set_ylabel(labels[col])
+        ax.set_title(labels[col], fontsize=11)
+        ax.set_xlim(-0.6, len(order) - 0.4)
+        ax.margins(y=0.15)
+
+    out_file = out_dir / f"grooming_WT_vs_KO_per_mouse_days{day_start}-{day_end}.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    logger.info(f"Per-mouse grooming comparison saved to {out_file}")
+    return per_mouse
+
+
+# Metric columns shared by every grooming WT-vs-KO view (key -> axis label)
+_GROOM_METRICS = [
+    ('groom_fraction_pct', 'Grooming time (% of session)'),
+    ('bout_rate_per_min', 'Grooming bouts / min'),
+    ('mean_bout_s', 'Mean bout duration (s)'),
+    ('total_groom_s', 'Total grooming time (s)'),
+]
+
+
+def _draw_groom_row(axes, df, order, colors, ylims, unit_word, annotate=True):
+    """Draw one row of grooming metric panels (scatter + group-mean line)."""
+    for ax, (col, label) in zip(axes, _GROOM_METRICS):
+        for gi, g in enumerate(order):
+            sub = df[df['genotype'] == g]
+            vals = sub[col].to_numpy()
+            jit = (np.random.default_rng(gi).random(len(vals)) - 0.5) * 0.12
+            ax.scatter(np.full(len(vals), gi) + jit, vals, s=120,
+                       color=colors.get(g, 'gray'), edgecolor='k', lw=0.7, zorder=3)
+            if annotate and 'mouse' in sub.columns:
+                for mouse_id, v, j in zip(sub['mouse'], vals, jit):
+                    ax.annotate(str(mouse_id), (gi + j, v), fontsize=7,
+                                xytext=(7, 0), textcoords='offset points', va='center')
+            if len(vals):
+                ax.hlines(np.mean(vals), gi - 0.25, gi + 0.25, color='k', lw=2, zorder=2)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels([f"{g}\n(n={(df['genotype'] == g).sum()} {unit_word})" for g in order])
+        ax.set_ylabel(label)
+        ax.set_xlim(-0.6, len(order) - 0.4)
+        ax.set_ylim(*ylims[col])
+
+
+def analyze_grooming_comparison_combined(paths: DataPaths, day_start: int = 3, day_end: int = 5):
+    """
+    Combined grooming WT-vs-KO figure: all-sessions (top row) and one-point-per-mouse
+    over days `day_start`-`day_end` (bottom row), sharing identical per-metric y-scales
+    and an identical scatter + group-mean style so the two views are directly comparable.
+    """
+    logger.info("Building combined grooming comparison (all-sessions vs per-mouse)...")
+    root = Path(paths.base_path)
+    summary = _collect_grooming_csvs(root, "grooming_session_summary.csv")
+    if summary.empty:
+        logger.warning("No grooming_session_summary.csv files found; run 'grooming' first.")
+        return
+    summary = summary.drop_duplicates(subset=['mouse', 'date'], keep='last')
+    summary['genotype'] = summary['genotype'].fillna('Unknown').astype(str)
+
+    summary['_dt'] = summary['date'].map(_parse_session_date)
+    summary = summary.sort_values(['mouse', '_dt'])
+    summary['day_idx'] = summary.groupby('mouse').cumcount() + 1
+
+    metric_cols = [c for c, _ in _GROOM_METRICS]
+    sel = summary[(summary['day_idx'] >= day_start) & (summary['day_idx'] <= day_end)]
+    per_mouse = (sel.groupby(['genotype', 'mouse'])
+                 .agg(**{c: (c, 'mean') for c in metric_cols})
+                 .reset_index())
+
+    order = [g for g in ['WT', 'KO'] if g in summary['genotype'].unique()]
+    colors = {'WT': 'steelblue', 'KO': 'crimson'}
+
+    # Shared y-limits per metric, anchored to the wider all-sessions range, from 0.
+    ylims = {}
+    for col in metric_cols:
+        hi = np.nanmax(np.concatenate([summary[col].to_numpy(), per_mouse[col].to_numpy()]))
+        ylims[col] = (0, hi * 1.15 if np.isfinite(hi) and hi > 0 else 1.0)
+
+    fig, axes = plt.subplots(2, len(metric_cols), figsize=(5 * len(metric_cols), 10))
+    fig.suptitle("Grooming WT vs KO — same scale: all sessions (top) vs one point per mouse (bottom)",
+                 fontsize=15, fontweight='bold', y=1.0)
+    _draw_groom_row(axes[0], summary, order, colors, ylims, unit_word='sessions', annotate=False)
+    _draw_groom_row(axes[1], per_mouse, order, colors, ylims, unit_word='mice', annotate=True)
+    for ax, (_, label) in zip(axes[0], _GROOM_METRICS):
+        ax.set_title(label, fontsize=11)
+    axes[0][0].annotate("All sessions", xy=(-0.32, 0.5), xycoords='axes fraction',
+                        rotation=90, ha='center', va='center', fontsize=13, fontweight='bold')
+    axes[1][0].annotate(f"Per mouse (days {day_start}-{day_end})", xy=(-0.32, 0.5),
+                        xycoords='axes fraction', rotation=90, ha='center', va='center',
+                        fontsize=13, fontweight='bold')
+
+    out_dir = root / "post_analysis" / "grooming_comparison"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"grooming_WT_vs_KO_combined_days{day_start}-{day_end}.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    logger.info(f"Combined grooming comparison saved to {out_file}")
+    return per_mouse
+
+
+# Tier-1 VAME stereotypy measures to compare (column -> short axis label).
+# "*" in the label flags metrics where a HIGHER value = more stereotyped.
+_TIER1_STEREOTYPY_METRICS = [
+    ('vame_combined_stereotypy_index', 'Combined Stereotypy Index*'),
+    ('vame_repetitive_behavior_index', 'Repetitive Behavior Index*'),
+    ('vame_sequence_mutual_info', 'Transition Predictability (MI)*'),
+    ('vame_sequence_cond_entropy', 'Transition Entropy'),
+    ('vame_motif_entropy', 'Motif Usage Entropy'),
+    ('vame_max_transition_prob', 'Max Transition Prob*'),
+    ('rqa_determinism', 'RQA Determinism*'),
+    ('rqa_laminarity', 'RQA Laminarity*'),
+    ('rqa_trapping_time', 'RQA Trapping Time*'),
+    ('vame_avg_bout_duration_frames', 'Mean Motif Bout (frames)*'),
+    ('vame_latent_rqa_det', 'Latent RQA Determinism*'),
+    ('vame_latent_participation_ratio', 'Latent Participation Ratio'),
+]
+
+
+def _draw_metric_panel(ax, df, col, label, order, colors, ylim, annotate):
+    """Draw a single metric panel (scatter + group-mean line) for WT/KO."""
+    for gi, g in enumerate(order):
+        sub = df[df['genotype'] == g].dropna(subset=[col])
+        vals = sub[col].to_numpy()
+        jit = (np.random.default_rng(gi).random(len(vals)) - 0.5) * 0.12
+        ax.scatter(np.full(len(vals), gi) + jit, vals, s=110,
+                   color=colors.get(g, 'gray'), edgecolor='k', lw=0.7, zorder=3)
+        if annotate and 'mouse' in sub.columns:
+            for mouse_id, v, j in zip(sub['mouse'], vals, jit):
+                ax.annotate(str(mouse_id), (gi + j, v), fontsize=7,
+                            xytext=(7, 0), textcoords='offset points', va='center')
+        if len(vals):
+            ax.hlines(np.mean(vals), gi - 0.25, gi + 0.25, color='k', lw=2, zorder=2)
+    counts = {g: int(df[df['genotype'] == g].dropna(subset=[col]).shape[0]) for g in order}
+    ax.set_xticks(range(len(order)))
+    ax.set_xticklabels([f"{g}\n(n={counts[g]})" for g in order], fontsize=8)
+    ax.set_title(label, fontsize=10)
+    ax.set_xlim(-0.6, len(order) - 0.4)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+
+
+# Tier-1 DLC-only behavioral measures (no VAME) — available for every mouse.
+_TIER1_BEHAVIOR_METRICS = [
+    ('total_distance_cm', 'Total Distance (cm)'),
+    ('avg_speed_moving_cm_s', 'Avg Speed Moving (cm/s)'),
+    ('peak_speed_cm_s', 'Peak Speed (cm/s)'),
+    ('time_moving_perc', 'Time Moving (%)'),
+    ('mean_abs_acceleration', 'Mean |Accel| (cm/s^2)'),
+    ('peak_acceleration', 'Peak Accel (cm/s^2)'),
+    ('movement_bout_freq_per_min', 'Movement Bouts / min'),
+    ('avg_bout_duration_sec', 'Mean Bout Duration (s)'),
+    ('bout_peak_accel_mean', 'Bout Peak Accel'),
+    ('bout_peak_decel_mean', 'Bout Peak Decel'),
+    ('turn_angle_mean_rad_per_frame', 'Mean Turn Angle (rad/frame)'),
+    ('path_tortuosity_mean', 'Path Tortuosity'),
+    ('time_in_center_perc', 'Time in Center (%)'),
+    ('spatial_entropy', 'Spatial Entropy'),
+    ('homebase_revisits', 'Homebase Revisits'),
+    ('cumulative_area_ratio_first_last_half', 'Area Ratio (1st/2nd half)'),
+]
+
+
+def _tier1_combined_figure(paths: DataPaths, metric_defs, title_prefix, note, subdir, file_stub,
+                           day_start: int, day_end: int, chunk_size: int):
+    """Core builder for the combined WT-vs-KO tier-1 figure (all sessions over per-mouse,
+    shared per-metric y-scale). Used for both VAME-stereotypy and DLC-only behavior sets."""
+    logger.info(f"Building {title_prefix} WT-vs-KO comparison (all sessions vs per-mouse)...")
+    root = Path(paths.base_path)
+    summary = _collect_post_analysis_csvs(root, "tier1_behavior", "tier1_behavior_summary.csv")
+    if summary.empty:
+        logger.warning("No tier1_behavior_summary.csv found; run 'of_tier1_behavior' first.")
+        return
+    summary = summary.drop_duplicates(subset=['mouse', 'date'], keep='last')
+    summary['genotype'] = summary['genotype'].fillna('Unknown').astype(str)
+
+    metrics = [(c, lab) for c, lab in metric_defs
+               if c in summary.columns and summary[c].notna().any()]
+    metric_cols = [c for c, _ in metrics]
+    if not metrics:
+        logger.warning(f"No {title_prefix} metrics with data were found.")
+        return
+
+    per_mouse = _per_mouse_day_average(summary, metric_cols, day_start, day_end)
+    order = [g for g in ['WT', 'KO'] if g in summary['genotype'].unique()]
+    colors = {'WT': 'steelblue', 'KO': 'crimson'}
+
+    ylims = {}
+    for col in metric_cols:
+        allv = np.concatenate([summary[col].to_numpy(dtype=float),
+                               per_mouse[col].to_numpy(dtype=float)])
+        allv = allv[np.isfinite(allv)]
+        if len(allv) == 0:
+            ylims[col] = None
+            continue
+        lo, hi = np.min(allv), np.max(allv)
+        pad = 0.12 * (hi - lo) if hi > lo else (abs(hi) * 0.1 + 1e-6)
+        ylims[col] = (lo - pad, hi + pad)
+
+    n = len(metrics)
+    n_chunks = int(np.ceil(n / chunk_size))
+    fig, axes = plt.subplots(2 * n_chunks, chunk_size,
+                             figsize=(4.6 * chunk_size, 4.6 * n_chunks), squeeze=False)
+    suptitle = (f"{title_prefix}: WT vs KO — same scale, all sessions vs per-mouse "
+                f"(days {day_start}-{day_end})")
+    if note:
+        suptitle += f"\n({note})"
+    fig.suptitle(suptitle, fontsize=15, fontweight='bold', y=1.005)
+
+    for idx, (col, lab) in enumerate(metrics):
+        c, k = idx // chunk_size, idx % chunk_size
+        _draw_metric_panel(axes[2 * c][k], summary, col, lab, order, colors, ylims[col], annotate=False)
+        _draw_metric_panel(axes[2 * c + 1][k], per_mouse, col, lab, order, colors, ylims[col], annotate=True)
+
+    for c in range(n_chunks):
+        axes[2 * c][0].annotate("All sessions", xy=(-0.38, 0.5), xycoords='axes fraction',
+                                rotation=90, ha='center', va='center', fontsize=11, fontweight='bold')
+        axes[2 * c + 1][0].annotate(f"Per mouse\n(days {day_start}-{day_end})",
+                                    xy=(-0.38, 0.5), xycoords='axes fraction', rotation=90,
+                                    ha='center', va='center', fontsize=11, fontweight='bold')
+    for idx in range(n, n_chunks * chunk_size):
+        c, k = idx // chunk_size, idx % chunk_size
+        axes[2 * c][k].axis('off')
+        axes[2 * c + 1][k].axis('off')
+
+    fig.tight_layout(rect=[0.02, 0, 1, 0.99])
+    out_dir = root / "post_analysis" / subdir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{file_stub}_days{day_start}-{day_end}.png"
+    fig.savefig(out_file, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    summary.sort_values(['genotype', 'mouse', 'date']).to_csv(
+        out_dir / f"{file_stub}_all_sessions.csv", index=False)
+    logger.info(f"{title_prefix} comparison saved to {out_file}")
+    return per_mouse
+
+
+def analyze_tier1_stereotypy_combined(paths: DataPaths, day_start: int = 3, day_end: int = 5,
+                                      chunk_size: int = 4):
+    """Combined WT-vs-KO figure for the tier-1 VAME stereotypy measures (all sessions over
+    per-mouse, shared y-scale). Mice lacking VAME labels drop out per metric."""
+    return _tier1_combined_figure(
+        paths, _TIER1_STEREOTYPY_METRICS, "Tier-1 VAME stereotypy",
+        "* higher = more stereotyped; mice without VAME labels are absent per metric",
+        "tier1_stereotypy_comparison", "tier1_stereotypy_WT_vs_KO_combined",
+        day_start, day_end, chunk_size)
+
+
+def analyze_tier1_behavior_combined(paths: DataPaths, day_start: int = 3, day_end: int = 5,
+                                    chunk_size: int = 4):
+    """Combined WT-vs-KO figure for the tier-1 DLC-only behavioral measures (no VAME), so
+    every mouse — including those without VAME labels — is included."""
+    return _tier1_combined_figure(
+        paths, _TIER1_BEHAVIOR_METRICS, "Tier-1 DLC behavior (no VAME)",
+        "kinematic & spatial measures from DLC only — all mice included",
+        "tier1_behavior_comparison", "tier1_behavior_WT_vs_KO_combined",
+        day_start, day_end, chunk_size)
+
+
 ANALYSIS_FUNCTIONS_OPENFIELD = {
     'metrics': extract_openfield_metrics,
     'of_tier1_behavior': analyze_of_tier1_behavior,
+    'of_motif_kinematics': analyze_vame_motif_kinematics,
+    'of_grooming': analyze_grooming_kinematics,
+    'of_grooming_comparison': analyze_grooming_genotype_comparison,
+    'of_grooming_per_mouse': analyze_grooming_per_mouse_comparison,
+    'of_grooming_combined': analyze_grooming_comparison_combined,
+    'of_tier1_stereotypy_combined': analyze_tier1_stereotypy_combined,
+    'of_tier1_behavior_combined': analyze_tier1_behavior_combined,
+    'of_pre_transition_neural': analyze_pre_transition_neural,
     'of_tier2_single_unit': analyze_of_tier2_single_unit,
     'of_tier3_lfp': analyze_of_tier3_lfp,
     'of_tier4_population': analyze_of_tier4_population,
     'of_tier5_modeling': analyze_of_tier5_modeling,
     'of_genotype_comparison': analyze_of_genotype_comparison,
+    'of_genotype_presentation': analyze_of_genotype_comparison,
     'all': None
 }

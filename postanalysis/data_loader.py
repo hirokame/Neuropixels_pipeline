@@ -18,12 +18,47 @@ from typing import Dict, Optional, Any, Tuple, List
 import json
 import logging
 from functools import lru_cache
-import spikeinterface.full as si
-import spikeinterface.preprocessing as spre
+try:  # spikeinterface is only needed for LFP loading; keep the other loaders importable without it
+    import spikeinterface.full as si
+    import spikeinterface.preprocessing as spre
+except Exception:  # pragma: no cover
+    si = None
+    spre = None
 from scipy.ndimage import convolve1d
 from dataclasses import dataclass
 from datetime import datetime
 import warnings
+
+def _read_bytes_tolerant(path, retries=4):
+    """Read a whole file. Network shares (SMB on macOS) sometimes fail the final close() with
+    EBADF after the data were read completely; that is harmless, so ignore it. Real read errors
+    are retried with backoff and then raised."""
+    import time
+    last = None
+    for attempt in range(retries + 1):
+        f = None
+        try:
+            f = open(path, 'rb')
+            data = f.read()
+        except OSError as e:
+            last = e
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        finally:
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        return data
+    raise last
+
+
+def _np_load(path, **kw):
+    """np.load that survives a failing close() on network shares (see _read_bytes_tolerant)."""
+    import io
+    return np.load(io.BytesIO(_read_bytes_tolerant(path)), **kw)
+
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -61,13 +96,24 @@ class DataStreamLoader:
 class SpikeDataLoader(DataStreamLoader):
     """
     Load spike data from Kilosort output.
+
+    After load(): self.rescued_ids = cluster ids relabelled good by the sparse-unit rescue (empty set if
+    use_rescued=False); self.amplitude_fallback = True if the session needed the amplitude-scale fallback.
     """
-    def load(self, kilosort_dir: Path) -> Dict[str, np.ndarray]:
+    rescued_ids: set = set()
+    amplitude_fallback: bool = False
+    def load(self, kilosort_dir: Path, include_mua: bool = False, use_rescued: bool = False) -> Dict[str, np.ndarray]:
         """
         Load spike times and clusters directly from kilosort directory.
         
         Args:
             kilosort_dir: Path to kilosort output directory
+            include_mua: If False (default) keep only BombCell 'good' units (unitType == 1).
+                If True also keep multi-unit clusters (unitType == 2). MUA must not be
+                treated as single units in tuning / cell-type analyses.
+            use_rescued: If True and BombCell.m wrote 'templates._bc_unit_labels_rescued.tsv', use its
+                'unitType_rescued' column: MUA that failed ONLY the refractory estimate and have a tiny
+                plain ISI-violation fraction (sparse, bursty MSNs) count as good.
         
         Returns:
             Dict with keys: 'spike_times_sec', 'spike_clusters', 'unique_clusters'
@@ -80,7 +126,7 @@ class SpikeDataLoader(DataStreamLoader):
         if not spike_times_path.exists():
              raise FileNotFoundError(f"spike_seconds_adj.npy not found in {kilosort_dir}")
              
-        spike_times = np.load(spike_times_path, mmap_mode='r')
+        spike_times = _np_load(spike_times_path)
         spike_times_sec = spike_times.flatten()
 
         # 2. Load Clusters
@@ -88,7 +134,7 @@ class SpikeDataLoader(DataStreamLoader):
         if not spike_clusters_path.exists():
             raise FileNotFoundError(f"spike_clusters.npy not found in {kilosort_dir}")
             
-        spike_clusters = np.load(spike_clusters_path, mmap_mode='r')
+        spike_clusters = _np_load(spike_clusters_path)
         spike_clusters = spike_clusters.flatten()
         unique_clusters = np.unique(spike_clusters)
         
@@ -107,12 +153,56 @@ class SpikeDataLoader(DataStreamLoader):
 
         # 4. Load Unit labels
         unit_labels = {}
+        self.rescued_ids = set()
+        self.amplitude_fallback = False
         labels_path = kilosort_dir.parent.parent / "kilosort4qMetrics" / "templates._bc_unit_labels.tsv"
         if labels_path.exists():
             try:
                 df_labels = pd.read_csv(labels_path, sep='\t')
                 if 'unitType' in df_labels.columns:
                     unit_labels = df_labels['unitType'].to_dict()
+                rescued_path = labels_path.with_name("templates._bc_unit_labels_rescued.tsv")
+                if use_rescued:
+                    if rescued_path.exists():
+                        df_r = pd.read_csv(rescued_path, sep='\t')
+                        keys = (df_r['phy_clusterID'].astype(int) if 'phy_clusterID' in df_r.columns else df_r.index)
+                        unit_labels = dict(zip(keys, df_r['unitType_rescued'].astype(int)))
+                        rescued_set = set(keys[df_r['rescued'].astype(bool).values])
+                        logger.info(f"Using rescued BombCell labels: {len(rescued_set)} MUA relabelled good")
+                        # Amplitude-scale fallback. In some sessions BombCell's raw amplitude came out ~25x too
+                        # small for every unit (median < 15 uV) while SNR stayed normal: an extraction / scaling
+                        # failure, not a property of the units. Those sessions lost nearly all good units to the
+                        # minAmplitude criterion. Here units that fail ONLY amplitude (or amplitude + the
+                        # refractory estimate with a tiny plain ISI-violation fraction) are kept.
+                        try:
+                            qm_path = labels_path.with_name("templates._bc_qMetrics.parquet")
+                            pr_path = labels_path.with_name("_bc_parameters._bc_qMetrics.parquet")
+                            if qm_path.exists() and pr_path.exists():
+                                Q = pd.read_parquet(qm_path); P = pd.read_parquet(pr_path).iloc[0]
+                                base = pd.read_csv(labels_path, sep='\t')['unitType'].values
+                                som = (base == 1) | (base == 2)
+                                med_amp = float(np.nanmedian(Q['rawAmplitude'].values[som])) if som.any() else np.nan
+                                if np.isfinite(med_amp) and med_amp < 15.0:
+                                    ok_other = ((Q['nSpikes'] >= P['minNumSpikes']) &
+                                                (Q['percentageSpikesMissing_gaussian'] <= P['maxPercSpikesMissing']) &
+                                                (Q['presenceRatio'] >= P['minPresenceRatio']) &
+                                                (Q['signalToNoiseRatio'] >= P['minSNR'])).values
+                                    rpv_ok = (Q['fractionRPVs_estimatedTauR'] <= P['maxRPVviolations']).values
+                                    isi_ok = (df_r['isiViolFrac'].values <= 0.005) if 'isiViolFrac' in df_r.columns else rpv_ok
+                                    keep = (base == 2) & ok_other & (rpv_ok | isi_ok)
+                                    n_add = 0
+                                    for k, flag in zip(keys, keep):
+                                        if flag and unit_labels.get(k) != 1:
+                                            unit_labels[k] = 1; rescued_set.add(k); n_add += 1
+                                    logger.error(f"BombCell raw amplitude looks broken in this session (median {med_amp:.1f} uV): "
+                                                 f"ignoring the amplitude criterion, {n_add} extra units kept. "
+                                                 f"Re-check raw waveform extraction for this session.")
+                                    self.amplitude_fallback = True
+                        except Exception as e:
+                            logger.warning(f"Amplitude-scale fallback failed: {e}")
+                        self.rescued_ids = rescued_set
+                    else:
+                        logger.warning("use_rescued=True but no rescued label file: re-run BombCell. Using strict labels.")
             except Exception as e:
                 logger.warning(f"Failed to load unit labels: {e}")
         else:
@@ -120,7 +210,8 @@ class SpikeDataLoader(DataStreamLoader):
         
         # --- Filter by unit_label == 1 or 2 ---
         if unit_labels:
-            valid_clusters = {cid for cid, label in unit_labels.items() if label in (1, 2)}
+            keep_labels = (1, 2) if include_mua else (1,)
+            valid_clusters = {cid for cid, label in unit_labels.items() if label in keep_labels}
             
             # Mask the unique clusters
             unique_mask = np.isin(unique_clusters, list(valid_clusters))
@@ -132,7 +223,7 @@ class SpikeDataLoader(DataStreamLoader):
             filtered_spike_times = spike_times_sec[spike_mask]
             
             logger.info(
-                f"Filtered to {len(filtered_unique_clusters)} valid units (labels 1 or 2) "
+                f"Filtered to {len(filtered_unique_clusters)} valid units (BombCell labels {keep_labels}) "
                 f"from {len(unique_clusters)} original units, and {len(filtered_spike_times)} spikes."
             )
             
@@ -199,7 +290,8 @@ class DLCDataLoader(DataStreamLoader):
         df_dlc: pd.DataFrame,
         video_fs: int = 60,
         px_per_cm: float = 30.0,
-        strobe_path: Optional[Path] = None
+        strobe_path: Optional[Path] = None,
+        allow_fixed_rate_fallback: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Calculate velocity from DLC data.
@@ -241,32 +333,66 @@ class DLCDataLoader(DataStreamLoader):
         y_cm_smooth = gaussian_filter1d(y_cm, sigma=2)
         
         # Try to load strobe times for accurate velocity calculation
-        strobe_times = np.load(strobe_path, mmap_mode='r').flatten()
+        if strobe_path is None or not Path(strobe_path).exists():
+            strobe_times = None
+        else:
+            strobe_times = _np_load(strobe_path).flatten()
         
         n_frames = len(x_cm_smooth)
-        n_strobes = len(strobe_times)
-        
-        if abs(n_strobes - n_frames) < 10:
+        n_strobes = len(strobe_times) if strobe_times is not None else -1
+
+        if strobe_times is not None and abs(n_strobes - n_frames) < 10:
             n = min(n_strobes, n_frames)
             strobe_times = strobe_times[:n]
             x_cm_smooth = x_cm_smooth[:n]
             y_cm_smooth = y_cm_smooth[:n]
-            
+
             # Calculate dt and velocity
             dt = np.diff(strobe_times)
             dt[dt <= 0] = np.nan # Avoid division by zero
-            
+
             dist = np.sqrt(np.diff(x_cm_smooth)**2 + np.diff(y_cm_smooth)**2)
             velocity = dist / dt
             velocity = np.nan_to_num(velocity, nan=0.0)
-            
+
             velocity_times = strobe_times[:-1]
             logger.info(f"Calculated velocity for {len(velocity)} frames using strobe timestamps")
         else:
-            logger.warning(f"Large mismatch between DLC frames ({n_frames}) and Strobe times ({n_strobes}). Using fixed frame rate.")
-            strobe_times = None
-            
+            if strobe_times is None:
+                logger.warning("No strobe file — using fixed frame rate for velocity.")
+            else:
+                msg = (f"Large mismatch between DLC frames ({n_frames}) and strobe times ({n_strobes}): "
+                       f"video time cannot be placed on the neural clock.")
+                if not allow_fixed_rate_fallback:
+                    raise ValueError(msg + " Pass allow_fixed_rate_fallback=True to use a fixed frame rate "
+                                           "(velocity_times will then NOT be aligned to spikes).")
+                logger.error(msg + " Using fixed frame rate: times are NOT aligned to spikes.")
+                warnings.warn(msg, RuntimeWarning)
+            # Fallback: uniform time axis at video_fs
+            dt_fixed = 1.0 / video_fs
+            dist = np.sqrt(np.diff(x_cm_smooth)**2 + np.diff(y_cm_smooth)**2)
+            velocity = dist / dt_fixed
+            velocity = np.nan_to_num(velocity, nan=0.0)
+            velocity_times = np.arange(len(velocity)) * dt_fixed
+            logger.info(f"Calculated velocity for {len(velocity)} frames using {video_fs} Hz fixed rate")
+
         return velocity, velocity_times
+
+    @staticmethod
+    def estimate_px_per_cm(df_dlc: pd.DataFrame, arena_cm: float, min_likelihood: float = 0.9) -> float:
+        """Pixel scale from the explored extent of the arena (0.5-99.5 percentile of well-tracked points).
+
+        Use this instead of the hard-coded 30 px/cm when the inner arena width is known. The animal's
+        body parts reach the walls, so the explored extent approximates the inner width.
+        """
+        scorer = df_dlc.columns.get_level_values(0).unique()[0]
+        xs, ys = [], []
+        for bp in df_dlc.columns.get_level_values(1).unique():
+            ok = df_dlc[(scorer, bp, 'likelihood')].values > min_likelihood
+            xs.append(df_dlc[(scorer, bp, 'x')].values[ok]); ys.append(df_dlc[(scorer, bp, 'y')].values[ok])
+        xs, ys = np.concatenate(xs), np.concatenate(ys)
+        ext = np.mean([np.diff(np.percentile(xs, [0.5, 99.5]))[0], np.diff(np.percentile(ys, [0.5, 99.5]))[0]])
+        return float(ext / arena_cm)
 
     def get_movement_onsets(
         self,
@@ -392,7 +518,7 @@ class EventDataLoader(DataStreamLoader):
         """
         try:
             if strobe_path and strobe_path.exists():
-                strobe_times = np.load(strobe_path, mmap_mode='r').flatten()
+                strobe_times = _np_load(strobe_path).flatten()
                 
                 # Retrieve indices: from columns first, else from the index itself
                 if time_column in event_df.columns:
@@ -561,7 +687,7 @@ class EventDataLoader(DataStreamLoader):
             lick_npy = getattr(paths, 'licking_seconds', None)
             if lick_npy and lick_npy.exists():
                 try:
-                    event_times = np.load(lick_npy)
+                    event_times = _np_load(lick_npy)
                     logger.info(f"Loaded {len(event_times)} licking events directly from {lick_npy}")
                 except Exception as e:
                     logger.warning(f"Failed to load licking_seconds.npy: {e}")
@@ -673,110 +799,366 @@ class EventDataLoader(DataStreamLoader):
         return event_times
 
 class PhotometryDataLoader(DataStreamLoader):
-    """Load photometry (TDT) data with proper absolute timestamp extraction."""
-    
-    def load(
-        self,
-        dff_path: Path,
-        raw_path: Path = None
-    ) -> Dict[str, np.ndarray]:
-        """
-        Load photometry dFF data from a MATLAB v7.3 (HDF5) .mat file.
+    """
+    Load TDT photometry on the NIDQ (spike / video) clock.
 
-        The dFF .mat is saved by TDT_dFF_stage2.m with struct layout:
-            dFF.pair(n).data  – dFF signal array
-            dFF.pair(n).Fs    – sampling rate (Hz)
-            dFF.pair(n).Ts    – normalized [0,1] timestamps (NOT usable)
+    Three things are handled here that the previous loader got wrong:
 
-        Timestamps are reconstructed as  t = arange(N) / Fs  (seconds from
-        session start), which aligns with spike_seconds_adj.npy (also t=0-based).
+    1. Sampling rate. ``quickdemod`` decimates the raw 6103.5 Hz stream by an integer factor
+       (round(fs/300) = 20), so the true rate is 305.176 Hz. Older ``*_offdemod.mat`` /
+       ``*_dFF.mat`` files store the nominal 300 Hz. The true rate is recovered from the
+       recording duration stored in the offdemod file.
+    2. Clock. TDT and SpikeGLX are started by hand a few seconds apart. The camera strobe is
+       recorded by both systems (TDT epoc ``Tr_<box>``; NIDQ digital line 0 ->
+       ``strobe_seconds.npy``), so TDT time is mapped onto NIDQ time pulse by pulse.
+    3. Bandwidth. ``*_dFF.mat`` is low-passed at 1 Hz and high-passed with a 10 s window.
+       With ``dff_source='offdemod'`` dF/F is recomputed from the demodulated 465/405 traces
+       (10 Hz bandwidth) with a gentle low-pass and a slow detrend only.
+    """
 
-        Args:
-            dff_path: Path to _dFF.mat file
-            raw_path: Unused (kept for call-site compatibility)
+    # Standard TDT RZ processor sample clocks
+    _TDT_RAW_RATES = [24414.0625 * 2.0 ** k for k in range(-5, 3)]
 
-        Returns:
-            Dict with 'dff_values' and 'dff_timestamps' (seconds from session start)
-        """
-        if not dff_path or not dff_path.exists():
-            raise FileNotFoundError(f"dFF file not found: {dff_path}")
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _find_offdemod(dff_path: Optional[Path], raw_path: Optional[Path]) -> Optional[Path]:
+        if raw_path is not None and Path(raw_path).exists():
+            return Path(raw_path)
+        if dff_path is not None:
+            cands = [q for q in Path(dff_path).parent.glob("*UnivRAW_offdemod.mat")
+                     if not q.name.startswith("._")]
+            if cands:
+                return cands[0]
+        return None
 
-        dff_vals = None
-        fs = None
+    @staticmethod
+    def _infer_strobe_path(tdt_file: Path) -> Optional[Path]:
+        """<mouse>/TDT/<yymmdd>/<file>  ->  <mouse>/<mouse>_<mmddyyyy>_g*/..._imec0/kilosort4/sorter_output/strobe_seconds.npy"""
+        try:
+            tdt_file = Path(tdt_file)
+            yymmdd = tdt_file.parent.name
+            if not (len(yymmdd) == 6 and yymmdd.isdigit()):
+                import re
+                m = re.search(r"-(\d{6})-", tdt_file.name)
+                yymmdd = m.group(1)
+            mmddyyyy = f"{yymmdd[2:4]}{yymmdd[4:6]}20{yymmdd[0:2]}"
+            mouse_dir = tdt_file.parent.parent.parent
+            hits = sorted(mouse_dir.glob(f"*_{mmddyyyy}_g*/*_imec0/kilosort4/sorter_output/strobe_seconds.npy"))
+            hits = [q for q in hits if not q.name.startswith("._")]
+            return hits[0] if hits else None
+        except Exception:
+            return None
 
-        # Primary: h5py (v7.3 HDF5 .mat)
+    @classmethod
+    def _snap_fs(cls, fs_est: float, nominal: float = 300.0) -> float:
+        best = None
+        for raw in cls._TDT_RAW_RATES:
+            k = round(raw / nominal)
+            if k < 1:
+                continue
+            c = raw / k
+            if best is None or abs(c - fs_est) < abs(best - fs_est):
+                best = c
+        if best is not None and abs(best - fs_est) / fs_est < 5e-4:
+            return float(best)
+        return float(fs_est)
+
+    def _read_offdemod(self, off_path: Path, box: Optional[int], channel: Optional[str] = 'auto') -> Dict[str, Any]:
+        """Return true Fs, the strobe epoc (TDT clock) and the 465/405 demodulated traces for the box."""
+        out: Dict[str, Any] = {}
+        with h5py.File(off_path, 'r') as f:
+            h = f['handles']
+            saved_fs = float(np.array(h['Fs']).squeeze())
+            # which box carries the camera strobe?
+            counts = {}
+            for b in range(1, 5):
+                key = f'Tr_{b}_on'
+                if key in h and h[key].dtype.kind == 'f':
+                    counts[b] = int(np.prod(h[key].shape))
+            if box is None:
+                box = max(counts, key=counts.get) if counts else 1
+            out['box'] = box
+            out['tdt_strobe'] = (np.array(h[f'Tr_{box}_on']).ravel().astype(np.float64)
+                                 if box in counts else np.array([]))
+            # Which fluorophore was recorded? Cohorts differ: green sensor on 465_1 (control 405_1)
+            # or red sensor on 560_2 (control 405_2). An unused channel sits at ~0.001 V noise.
+            options = {'465': (f'Fi{box}rOffDmd465_1', f'Fi{box}rOffDmd405_1', 0),
+                       '560': (f'Fi{box}rOffDmd560_2', f'Fi{box}rOffDmd405_2', 2)}
+            if channel in (None, 'auto'):
+                levels = {}
+                for name, (sk, _, _) in options.items():
+                    if sk in h:
+                        x = h[sk][0, ::50] if h[sk].ndim == 2 else np.array(h[sk]).ravel()[::50]
+                        levels[name] = float(np.nanmedian(x))
+                channel = max(levels, key=levels.get)
+                if levels[channel] < 0.01:
+                    logger.warning(f"All photometry channels look empty in {off_path.name}: {levels}")
+                logger.info(f"Photometry channel auto-selected: {channel} (median levels {levels})")
+            sig_key, ctl_key, pair_index = options[str(channel)]
+            out['channel'], out['pair_index'] = str(channel), pair_index
+            n = int(h[sig_key].shape[-1])
+            out['n'] = n
+            out['sig'] = np.array(h[sig_key]).ravel().astype(np.float64)
+            out['ctl'] = np.array(h[ctl_key]).ravel().astype(np.float64)
+            fs_true = saved_fs
+            if 'whole_session_sampleNs' in f and 'orig_Fs' in f:
+                dur = float(np.array(f['whole_session_sampleNs']).squeeze()) / float(np.array(f['orig_Fs']).squeeze())
+                fs_est = n / dur
+                if abs(saved_fs - fs_est) / fs_est > 2e-3:       # saved value is the nominal rate
+                    fs_true = self._snap_fs(fs_est, nominal=saved_fs)
+                    logger.info(f"TDT Fs: file says {saved_fs:.3f} Hz, duration implies {fs_est:.3f} Hz "
+                                f"-> using {fs_true:.6f} Hz")
+            out['fs'] = fs_true
+        return out
+
+    @staticmethod
+    def _read_dff_mat(dff_path: Path, box_index: int = 0, pair_index: int = 0) -> Tuple[np.ndarray, float]:
+        dff_vals, fs = None, None
         try:
             with h5py.File(dff_path, 'r') as f:
-                pair_ds = f['dFF']['pair']          # object-reference array (1, n_pairs)
-                pair_refs = np.ravel(pair_ds)
-                # pair index 0 = 465 sensor / 405 control (first meaningful dFF)
-                pair_grp = f[pair_refs[0]]
+                pair_refs = np.ravel(f['dFF']['pair'])
+                pair_grp = f[pair_refs[min(pair_index, len(pair_refs) - 1)]]
                 dff_vals = np.array(pair_grp['data']).squeeze().astype(np.float64)
                 fs = float(np.array(pair_grp['Fs']).squeeze())
-                logger.info(f"Loaded dFF via h5py: {len(dff_vals)} samples @ {fs:.1f} Hz")
-        except Exception as e:
-            logger.info(f"h5py dFF load unavailable ({e}); using scipy.io fallback")
-
-        # Fallback: scipy.io (older v5 .mat)
+        except Exception:
+            pass
         if dff_vals is None:
+            dff_struct = sio.loadmat(dff_path)
+            obj = dff_struct.get('dFF', None)
+            if obj is None:
+                obj = dff_struct.get('dFFOut', None)
+            if obj is None:
+                standard_keys = {'__header__', '__version__', '__globals__'}
+                var_name = next((k for k in dff_struct if k not in standard_keys), None)
+                obj = dff_struct[var_name] if var_name else None
+            val = obj[0, 0]
+            names = set(val.dtype.names)
+            if 'pair' in names:
+                pa = val['pair']
+                pair0 = pa[0, min(pair_index, pa.shape[1] - 1)]
+            elif 'box' in names:
+                box_arr = val['box']
+                bi = min(box_index, box_arr.shape[1] - 1)
+                pa = box_arr[0, bi]['pair']
+                pair0 = pa[0, min(pair_index, pa.shape[1] - 1)]
+            else:
+                raise ValueError(f"Unrecognised dFF struct in {dff_path}")
+            dff_vals = np.array(pair0['data']).squeeze().astype(np.float64)
+            fs = float(np.array(pair0['Fs']).squeeze())
+        return np.atleast_1d(dff_vals).ravel(), fs
+
+    @staticmethod
+    def compute_dff(sig: np.ndarray, ctl: np.ndarray, fs: float,
+                    lowpass_hz: Optional[float] = 5.0, detrend_sec: Optional[float] = 120.0,
+                    fit_control: bool = True) -> np.ndarray:
+        """Isosbestic-corrected dF/F.
+
+        1. light low-pass of both channels,
+        2. each channel is turned into its own dF/F0 with a slow moving-average baseline F0
+           (removes bleaching separately in each channel),
+        3. the 405 -> signal slope is fitted on these DETRENDED traces and b * dF/F(405) is subtracted.
+
+        The previous version (and pMAT's DeltaF) fitted 405 -> signal on the raw whole-session traces. That fit
+        is dominated by the shared slow bleaching decay, so its slope is far too large for fast fluctuations:
+        it over-subtracted 405 and left the "corrected" trace anti-correlated with 405 (r down to -0.9).
+        With fit_control=False only steps 1-2 are applied (used for the control trace itself).
+        """
+        from scipy.signal import butter, sosfiltfilt, fftconvolve
+        sig = pd.Series(sig).interpolate(limit_direction='both').values.astype(np.float64)
+        ctl = pd.Series(ctl).interpolate(limit_direction='both').values.astype(np.float64)
+        if lowpass_hz and lowpass_hz < fs / 2:
+            sos = butter(2, lowpass_hz / (fs / 2), output='sos')
+            sig, ctl = sosfiltfilt(sos, sig), sosfiltfilt(sos, ctl)
+
+        def _dff0(x):
+            w = int((detrend_sec or 120.0) * fs) | 1
+            if w >= len(x):
+                f0 = np.full_like(x, np.median(x))
+            else:
+                win = np.hanning(w)
+                f0 = fftconvolve(x, win, mode='same') / fftconvolve(np.ones_like(x), win, mode='same')
+            f0 = np.where(np.abs(f0) < 1e-9, np.median(x), f0)
+            return (x - f0) / f0
+
+        d_sig = _dff0(sig)
+        if not fit_control:
+            return d_sig
+        d_ctl = _dff0(ctl)
+        e = int(5 * fs)                                   # ignore LED settling / filter edges when fitting
+        sl = slice(e, len(sig) - e) if len(sig) > 4 * e else slice(None)
+        x, y = d_ctl[sl], d_sig[sl]
+        # plain least squares on ALL samples: the large shared excursions (cable knocks, movement) are exactly what
+        # the control has to remove, so they must not be trimmed from the fit
+        keep = np.ones(len(x), bool)
+        slope = float(np.dot(x[keep] - x[keep].mean(), y[keep] - y[keep].mean()) /
+                      (np.dot(x[keep] - x[keep].mean(), x[keep] - x[keep].mean()) + 1e-20))
+        if slope < 0:
+            logger.warning(f"405 -> signal slope is negative ({slope:.3f}) on the fast timescale; no 405 subtraction applied")
+            slope = 0.0
+        PhotometryDataLoader._last_fit_slope = slope
+        return d_sig - slope * d_ctl
+
+    # --------------------------------------------------------------------- load
+    def load(
+        self,
+        dff_path: Optional[Path],
+        raw_path: Optional[Path] = None,
+        strobe_path: Optional[Path] = None,
+        dff_source: str = 'auto',
+        lowpass_hz: Optional[float] = 5.0,
+        detrend_sec: Optional[float] = 120.0,
+        box: Optional[int] = None,
+        channel: Optional[str] = 'auto',
+        require_sync: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Args:
+            dff_path: ``*_dFF.mat`` (stage 2). May be None if raw_path is given.
+            raw_path: ``*_UnivRAW_offdemod.mat`` (stage 1). Looked up next to dff_path if omitted.
+            strobe_path: NIDQ ``strobe_seconds.npy``. Inferred from the folder layout if omitted.
+            dff_source: 'offdemod' = recompute dF/F from stage 1 (recommended),
+                        'mat' = use the 0.1-1 Hz band-limited stage-2 values,
+                        'auto' = 'offdemod' when stage 1 is available, else 'mat'.
+            channel: 'auto' (pick the channel that carries signal), '465' (green sensor, 405_1 control)
+                     or '560' (red sensor on sensor 2, 405_2 control).
+            require_sync: raise instead of warning when the strobe alignment is impossible.
+
+        Returns dict with
+            dff_values, dff_timestamps (seconds on the NIDQ / spike clock),
+            dff_timestamps_tdt (TDT clock), fs, sync (dict describing the alignment).
+        """
+        dff_path = Path(dff_path) if dff_path else None
+        if dff_path is not None and not dff_path.exists():
+            raise FileNotFoundError(f"dFF file not found: {dff_path}")
+        off_path = self._find_offdemod(dff_path, raw_path)
+        if dff_path is None and off_path is None:
+            raise FileNotFoundError("No photometry file given")
+
+        off = None
+        if off_path is not None:
             try:
-                dff_struct = sio.loadmat(dff_path)
+                off = self._read_offdemod(off_path, box, channel)
+            except Exception as e:
+                logger.warning(f"Could not read {off_path.name}: {e}")
 
-                # Common formats:
-                # 1) dFF(1).pair(1).data/Fs/Ts
-                # 2) dFFOut(1).box(1).pair(1).data/Fs/Ts
-                obj = dff_struct.get('dFF', None)
-                if obj is None:
-                    obj = dff_struct.get('dFFOut', None)
+        use_off = (dff_source == 'offdemod') or (dff_source == 'auto' and off is not None)
+        if use_off:
+            if off is None:
+                raise FileNotFoundError("dff_source='offdemod' requested but stage-1 file is unavailable")
+            fs = off['fs']
+            dff_vals = self.compute_dff(off['sig'], off['ctl'], fs, lowpass_hz, detrend_sec)
+            # Control traces processed exactly like the signal but WITHOUT isosbestic correction.
+            # Anything the 405 trace shares with behaviour / spikes is movement or haemodynamic artefact,
+            # so running an analysis on 'control_values' gives its artefact floor.
+            _flat = np.ones_like(off['ctl'])
+            ctl_vals = self.compute_dff(off['ctl'], _flat, fs, lowpass_hz, detrend_sec, fit_control=False)
+            sig_raw_vals = self.compute_dff(off['sig'], _flat, fs, lowpass_hz, detrend_sec, fit_control=False)
+            source = 'offdemod'
+        else:
+            dff_vals, fs_saved = self._read_dff_mat(
+                dff_path, box_index=(off['box'] - 1) if off else 0,
+                pair_index=off['pair_index'] if off else (2 if str(channel) == '560' else 0))
+            fs = off['fs'] if off is not None else fs_saved
+            if off is None:
+                logger.warning("Stage-1 file not found: cannot verify the photometry sampling rate "
+                               f"(using stored {fs_saved} Hz, which is nominal in older files).")
+            source = 'mat'
 
-                if obj is None:
-                    standard_keys = {'__header__', '__version__', '__globals__'}
-                    var_name = next((k for k in dff_struct if k not in standard_keys), None)
-                    obj = dff_struct[var_name] if var_name else None
+        if not use_off:
+            ctl_vals = sig_raw_vals = None
+        else:
+            # LED switch-on / filter-edge transients reach several hundred % in the first seconds: blank them
+            _e = int(5 * fs)
+            for _arr in (dff_vals, ctl_vals, sig_raw_vals):
+                if _arr is not None and len(_arr) > 4 * _e:
+                    _arr[:_e] = 0.0
+                    _arr[-_e:] = 0.0
+        t_tdt = np.arange(len(dff_vals)) / fs
 
-                if obj is not None and hasattr(obj, 'shape') and obj.shape[0] > 0 and obj.shape[1] > 0:
-                    val = obj[0, 0]
+        # ---- map TDT clock -> NIDQ clock with the shared camera strobe
+        sync = {'method': 'none', 'fs': fs, 'source': source,
+                'channel': off['channel'] if off else str(channel)}
+        ts = t_tdt
+        if strobe_path is None:
+            strobe_path = self._infer_strobe_path(off_path or dff_path)
+        ni = None
+        if strobe_path is not None and Path(strobe_path).exists():
+            ni = _np_load(strobe_path).ravel().astype(np.float64)
+        td = off['tdt_strobe'] if off is not None else np.array([])
+        problem = None
+        if ni is None:
+            problem = "NIDQ strobe_seconds.npy not found"
+        elif len(td) == 0:
+            problem = "no camera-strobe epoc (Tr_<box>) in the TDT file"
+        elif len(td) != len(ni) or len(td) < 10:
+            problem = f"strobe count mismatch (TDT {len(td)} vs NIDQ {len(ni)})"
+        if problem is None:
+            slope, icpt = np.polyfit(td, ni, 1)
+            resid = ni - (slope * td + icpt)
+            if np.std(resid) > 2e-3:
+                problem = f"strobe trains do not line up (residual SD {np.std(resid)*1e3:.2f} ms)"
+            else:
+                ts = np.interp(t_tdt, td, ni)
+                outside = (t_tdt < td[0]) | (t_tdt > td[-1])
+                ts[outside] = slope * t_tdt[outside] + icpt      # np.interp clamps; extrapolate linearly
+                sync.update(method='strobe', offset_s=float(ni[0] - td[0]), slope=float(slope),
+                            intercept=float(icpt), resid_ms=float(np.std(resid) * 1e3),
+                            n_pulses=int(len(td)), strobe_path=str(strobe_path))
+                logger.info(f"Photometry synced to NIDQ clock: offset {sync['offset_s']:.3f} s, "
+                            f"drift {(slope-1)*1e6:.2f} ppm, residual {sync['resid_ms']:.3f} ms")
+        if problem is not None:
+            msg = (f"Photometry NOT aligned to the spike clock: {problem}. "
+                   f"Timestamps are on the TDT clock (unknown offset of several seconds).")
+            if require_sync:
+                raise RuntimeError(msg)
+            logger.error(msg)
+            warnings.warn(msg, RuntimeWarning)
+            sync['problem'] = problem
 
-                    if hasattr(val, 'dtype') and val.dtype.names:
-                        field_names = set(val.dtype.names)
-
-                        # Format 1: dFF -> pair
-                        if 'pair' in field_names:
-                            pair_arr = val['pair']
-                            pair0 = pair_arr[0, 0]
-                            dff_vals = np.array(pair0['data']).squeeze().astype(np.float64)
-                            fs = float(np.array(pair0['Fs']).squeeze())
-
-                        # Format 2: dFFOut -> box -> pair
-                        elif 'box' in field_names:
-                            box_arr = val['box']
-                            # Use the first box by default; downstream analysis only
-                            # requires one DA trace and this mirrors prior behavior.
-                            box0 = box_arr[0, 0]
-                            pair_arr = box0['pair']
-                            pair0 = pair_arr[0, 0]
-                            dff_vals = np.array(pair0['data']).squeeze().astype(np.float64)
-                            fs = float(np.array(pair0['Fs']).squeeze())
-            except Exception as e2:
-                raise ValueError(f"Could not load dFF from {dff_path}: {e2}")
-
-        if dff_vals is None or fs is None:
-            raise ValueError(f"Failed to extract dFF data or Fs from {dff_path}")
-
-        dff_vals = np.atleast_1d(dff_vals).flatten()
-
-        # dFF.pair.Ts is normalized to [0,1] by MATLAB — reconstruct from Fs instead
-        ts_abs = np.arange(len(dff_vals)) / fs
-
-        logger.info(
-            f"Loaded photometry data: {len(dff_vals)} samples, "
-            f"time range: {ts_abs[0]:.2f} - {ts_abs[-1]:.2f} s @ {fs:.1f} Hz"
-        )
-
+        logger.info(f"Loaded photometry ({source}): {len(dff_vals)} samples @ {fs:.4f} Hz, "
+                    f"{ts[0]:.2f} - {ts[-1]:.2f} s")
         return {
             'dff_values': dff_vals,
-            'dff_timestamps': ts_abs
+            'control_values': ctl_vals,          # 405 nm, no correction (None for dff_source='mat')
+            'signal_uncorrected_values': sig_raw_vals,
+            'isosbestic_fit_slope': getattr(PhotometryDataLoader, '_last_fit_slope', None) if use_off else None,
+            'dff_timestamps': ts,
+            'dff_timestamps_tdt': t_tdt,
+            'fs': fs,
+            'channel': sync['channel'],
+            'sync': sync,
         }
+
+
+def derive_da_state(dff: np.ndarray, t: np.ndarray, fs: float,
+                    level_smooth_s: float = 0.5, slope_smooth_s: float = 1.0,
+                    transient_z: float = 2.0, transient_min_gap_s: float = 1.0) -> Dict[str, np.ndarray]:
+    """Derived dopamine state variables for encoding models (Phase 0 of the analysis brief).
+
+    level     robust z-score of dF/F smoothed with a Gaussian of SD level_smooth_s
+    slope     time derivative (z per second) of dF/F smoothed with SD slope_smooth_s
+    rising    slope > +0.5 z/s  (boolean);  falling: slope < -0.5 z/s
+    transient_onset / transient_peak   sample indices of transients: peaks of the level trace above
+              transient_z with prominence >= 1, at least transient_min_gap_s apart; onset = last crossing of
+              level 0.5 before the peak
+    All arrays are aligned with `t`. Level and slope are deliberately separate regressors: the sensor is
+    slow and spatially averaged, so the sign of the slope (rising vs falling) is the time-resolved
+    information it carries, not spike-to-transient timing.
+    """
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.signal import find_peaks
+    x = np.asarray(dff, float)
+    med = np.nanmedian(x); mad = 1.4826 * np.nanmedian(np.abs(x - med))
+    z = np.clip((x - med) / (mad if mad > 0 else (np.nanstd(x) or 1.0)), -15, 15)
+    level = gaussian_filter1d(z, level_smooth_s * fs)
+    slope = np.gradient(gaussian_filter1d(z, slope_smooth_s * fs)) * fs
+    pk, _ = find_peaks(level, height=transient_z, prominence=1.0, distance=int(transient_min_gap_s * fs))
+    onset = []
+    for p in pk:
+        below = np.where(level[:p] < 0.5)[0]
+        onset.append(int(below[-1]) if len(below) else 0)
+    return dict(level=level, slope=slope, rising=slope > 0.5, falling=slope < -0.5,
+                transient_peak=pk.astype(int), transient_onset=np.asarray(onset, int), t=np.asarray(t))
 
 
 class StrobeDataLoader(DataStreamLoader):
@@ -795,7 +1177,7 @@ class StrobeDataLoader(DataStreamLoader):
         if not strobe_path or not strobe_path.exists():
             raise FileNotFoundError(f"Strobe file not found: {strobe_path}")
         
-        strobe_seconds = np.load(strobe_path, mmap_mode='r')
+        strobe_seconds = _np_load(strobe_path)
         strobe_seconds = strobe_seconds.flatten()
         
         logger.info(f"Loaded {len(strobe_seconds)} strobe timestamps")
@@ -807,7 +1189,8 @@ class VAMEDataLoader(DataStreamLoader):
     VAME data is typically structured as:
     vame_dir / results / <session_name> / VAME_Stability / <method>-<n_clusters> / <labels>.npy
     """
-    def load(self, vame_dir: Path, method: str = 'kmeans', n_clusters: int = 10) -> Dict[str, Any]:
+    def load(self, vame_dir: Path, method: str = 'kmeans', n_clusters: int = 10,
+              date_str: Optional[str] = None) -> Dict[str, Any]:
         """
         Load VAME labels and latent vectors.
         
@@ -815,6 +1198,9 @@ class VAMEDataLoader(DataStreamLoader):
             vame_dir: Path to VAME project directory
             method: 'kmeans' or 'hmm'
             n_clusters: Number of clusters (motifs)
+            date_str: Optional ISO date string (YYYY-MM-DD) used to pick the
+                      matching session directory when results contains multiple
+                      per-day subdirectories (e.g. multi-session VAME).
             
         Returns:
             Dict containing labels, latent_vectors, and metadata
@@ -826,13 +1212,34 @@ class VAMEDataLoader(DataStreamLoader):
         if not results_dir.exists():
             raise FileNotFoundError(f"VAME results directory not found: {results_dir}")
             
-        # 1. Auto-discover session name (should be only one subdirectory in results)
+        # 1. Auto-discover session name; prefer the directory matching date_str
         session_dirs = [d for d in results_dir.iterdir() if d.is_dir()]
         if not session_dirs:
             raise FileNotFoundError(f"No session results found in {results_dir}")
         
-        # Use the first directory found as the session directory
-        session_dir = session_dirs[0]
+        session_dir = None
+        # Try to match by date string (YYYY-MM-DD or compact variants)
+        if date_str:
+            # Normalise to YYYY-MM-DD so we can match ISO date fragments in folder names
+            try:
+                from datetime import datetime
+                for fmt in ("%Y-%m-%d", "%m%d%Y", "%y%m%d", "%Y%m%d"):
+                    try:
+                        dt = datetime.strptime(date_str, fmt)
+                        iso = dt.strftime("%Y-%m-%d")
+                        break
+                    except ValueError:
+                        continue
+                else:
+                    iso = date_str  # fallback: use as-is
+                for sd in session_dirs:
+                    if iso in sd.name:
+                        session_dir = sd
+                        break
+            except Exception:
+                pass
+        if session_dir is None:
+            session_dir = session_dirs[0]  # fallback: first directory
         session_name = session_dir.name
         
         stability_dir = session_dir / "VAME_Stability"
@@ -853,25 +1260,25 @@ class VAMEDataLoader(DataStreamLoader):
             else:
                 raise FileNotFoundError(f"VAME labels not found in {method_dir}")
                 
-        labels = np.load(label_path)
+        labels = _np_load(label_path)
         
         # 3. Load Latent Vectors
         latent_path = stability_dir / "latent_vectors.npy"
         latent_vectors = None
         if latent_path.exists():
-            latent_vectors = np.load(latent_path)
+            latent_vectors = _np_load(latent_path)
             
         # 4. Load Motif Usage and Cluster Centers (if kmeans)
         motif_usage = None
         usage_path = method_dir / f"motif_usage_{session_name}.npy"
         if usage_path.exists():
-            motif_usage = np.load(usage_path)
+            motif_usage = _np_load(usage_path)
             
         cluster_centers = None
         if method == 'kmeans':
             centers_path = method_dir / f"cluster_center_{session_name}.npy"
             if centers_path.exists():
-                cluster_centers = np.load(centers_path)
+                cluster_centers = _np_load(centers_path)
         
         logger.info(f"Loaded VAME {method} labels for session {session_name}: {len(labels)} frames")
         
@@ -918,6 +1325,8 @@ class LFPDataLoader(DataStreamLoader):
         # Load Extractor
         try:
             # We assume it's a binary recording saved by spikeinterface
+            if si is None:
+                raise ImportError("spikeinterface is required for LFP loading")
             self.extractor = si.load_extractor(lfp_dir)
             
             # Ensure loaded is a BaseRecording
@@ -949,8 +1358,8 @@ class LFPDataLoader(DataStreamLoader):
              return
              
         # Load sample
-        spike_samples = np.load(st_path, mmap_mode='r').flatten()
-        spike_adj = np.load(sa_path, mmap_mode='r').flatten()
+        spike_samples = _np_load(st_path).flatten()
+        spike_adj = _np_load(sa_path).flatten()
         
         # Use a subset for fitting to save memory/time
         n_points = 50000
@@ -966,10 +1375,22 @@ class LFPDataLoader(DataStreamLoader):
         A = np.vstack([x, np.ones(len(x))]).T
         m, c = np.linalg.lstsq(A, y, rcond=None)[0]
         
-        # LFP sample i correspond to Spike sample i * 30 (approx, hardware decimation 30kHz->1kHz)
-        # So LFP_Aligned_Time = m * (LFP_Sample * 30) + c
-        self.sync_params = {'m': m, 'c': c, 'ratio': 30.0} 
-        logger.info(f"LFP Sync: fit m={m:.9f}, c={c:.4f} using spike times (assumed 30:1 ratio)")
+        # The LFP was resampled in software from the AP stream, so LFP sample i corresponds to
+        # AP sample i * (imSampRate / lfp_fs). imSampRate is the calibrated rate (e.g. 29999.709),
+        # so the ratio is NOT exactly 30; assuming 30 drifts ~10 ppm (~17 ms per 30 min).
+        ratio = 30.0
+        try:
+            imec_dir = self.kilosort_dir.parent.parent
+            metas = [q for q in imec_dir.glob("*.ap.meta") if not q.name.startswith("._")]
+            metas.sort(key=lambda q: ("tcat" not in q.name, q.name))
+            for line in metas[0].read_text(errors="ignore").splitlines():
+                if line.startswith("imSampRate="):
+                    ratio = float(line.split("=", 1)[1]) / float(self.fs)
+                    break
+        except Exception as e:
+            logger.warning(f"Could not read imSampRate for LFP sync ({e}); assuming 30:1 ratio")
+        self.sync_params = {'m': m, 'c': c, 'ratio': ratio}
+        logger.info(f"LFP Sync: fit m={m:.9f}, c={c:.4f} using spike times (AP:LFP ratio {ratio:.6f})")
 
     def get_data(
         self, 
@@ -1291,7 +1712,8 @@ def load_session_data(
     mouse_id: str,
     day: str,
     base_path: str = ".",
-    neural_base_path: Optional[str] = None
+    neural_base_path: Optional[str] = None,
+    genotype: Optional[str] = None,
 ) -> DataPaths:
     """Main function to find and load all data files for a session."""
     base_path = Path(base_path)
@@ -1311,7 +1733,8 @@ def load_session_data(
         date_yyyymmdd=date_formats['yyyymmdd'],
         date_yymmdd=date_formats['yymmdd'],
         base_path=base_path,
-        neural_base_path=neural_base_path
+        neural_base_path=neural_base_path,
+        genotype=genotype if genotype is not None else 'Unknown',
     )
     
     # 3. Locate Neural Data
@@ -1416,19 +1839,21 @@ def load_session_data(
     
     # VAME
     try:
-        # Search for vame_inference_* directories
-        vame_pattern = "vame*"
-        vame_dirs = list(base_path.glob(vame_pattern))
+        vame_dirs = [d for d in base_path.glob("vame*") if d.is_dir()]
+        # Prefer folder that contains the mouse_id, then fall back to any vame folder
         for vd in vame_dirs:
-            if vd.is_dir() and mouse_id in vd.name:
+            if mouse_id in vd.name:
                 paths.vame_dir = vd
                 break
-        
         if not paths.vame_dir:
-             # Look for vame_inference inside a potential subfolder
-             vame_inference = next(base_path.rglob(f"vame_inference_{mouse_id}"), None)
-             if vame_inference:
-                 paths.vame_dir = vame_inference
-    except: pass
+            # rglob for explicitly named vame_inference_{mouse_id}
+            named = next(base_path.rglob(f"vame_inference_{mouse_id}"), None)
+            if named:
+                paths.vame_dir = named
+        if not paths.vame_dir and vame_dirs:
+            # Accept any vame_inference directory present in the base_path
+            paths.vame_dir = vame_dirs[0]
+    except Exception:
+        pass
     
     return paths

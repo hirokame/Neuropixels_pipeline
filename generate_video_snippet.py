@@ -26,8 +26,27 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
-from scipy.signal import morlet2, cwt
 from scipy.ndimage import gaussian_filter1d
+
+# scipy.signal.morlet2 / cwt were removed in SciPy >= 1.15. Use them if present,
+# otherwise fall back to local equivalents that reproduce the same output.
+try:
+    from scipy.signal import morlet2 as _morlet2, cwt as _cwt
+except ImportError:
+    from scipy.signal import convolve as _convolve
+
+    def _morlet2(M, s, w=5):
+        x = (np.arange(0, M) - (M - 1.0) / 2) / s
+        wavelet = np.exp(1j * w * x) * np.exp(-0.5 * x ** 2) * np.pi ** (-0.25)
+        return np.sqrt(1.0 / s) * wavelet
+
+    def _cwt(data, wavelet, widths, w=5):
+        output = np.empty((len(widths), len(data)), dtype=np.complex128)
+        for ind, width in enumerate(widths):
+            N = int(np.min([10 * width, len(data)]))
+            wavelet_data = np.conj(wavelet(N, width, w=w)[::-1])
+            output[ind] = _convolve(data, wavelet_data, mode='same')
+        return output
 
 import cv2
 import imageio.v3 as iio
@@ -77,7 +96,7 @@ def wavelet_spectrogram(signal, fs, freqs=None, n_cycles=6):
         freqs = np.logspace(np.log10(1), np.log10(150), 80)
 
     widths = n_cycles * fs / (2 * np.pi * freqs)
-    cwtm = cwt(signal, morlet2, widths, w=n_cycles)
+    cwtm = _cwt(signal, _morlet2, widths, w=n_cycles)
     power = np.abs(cwtm) ** 2
     return power, freqs
 
@@ -207,6 +226,8 @@ def generate_composite_video(
     output_fps: int = 60,
     rastermap_subset: str = "msn_fsi",
     scrolling_window: float = 5.0,
+    skip_events: bool = False,
+    video_path: str = None,
 ):
     """Build the composite video frame-by-frame."""
 
@@ -219,6 +240,15 @@ def generate_composite_video(
     # 1. Resolve all paths
     # ------------------------------------------------------------------
     paths = load_session_data(mouse_id, day, base_path)
+
+    # Optional override: point at a video .avi outside the standard Video/ folder
+    if video_path is not None:
+        vp = Path(video_path)
+        if not vp.exists():
+            print(f"\n❌ ERROR: --video-path does not exist: {vp}")
+            sys.exit(1)
+        paths.video_avi = vp
+
     print_data_summary(paths)
 
     # ------------------------------------------------------------------
@@ -366,27 +396,40 @@ def generate_composite_video(
     # ------------------------------------------------------------------
     # 7. Load events (lick & water)
     # ------------------------------------------------------------------
-    logger.info("Loading lick & water events ...")
-    # Lick & water times — load directly from pre-extracted npy files
-    lick_npy   = paths.kilosort_dir / "licking_seconds.npy"
-    reward_npy = paths.kilosort_dir / "reward_seconds.npy"
-
-    if lick_npy.exists():
-        lick_times = np.load(lick_npy).flatten()
-        logger.info(f"Loaded {len(lick_times)} lick events from licking_seconds.npy")
+    if skip_events:
+        logger.info("Skipping lick & water events (--skip-events flag set).")
+        lick_times = np.array([])
+        water_times = np.array([])
     else:
-        logger.warning("licking_seconds.npy not found — falling back to EventDataLoader")
-        event_loader = EventDataLoader(paths.neural_base)
-        lick_times = event_loader.get_event_times_by_type('licking', paths)
+        logger.info("Loading lick & water events ...")
+        # Lick & water times — load directly from pre-extracted npy files
+        lick_npy   = paths.kilosort_dir / "licking_seconds.npy"
+        reward_npy = paths.kilosort_dir / "reward_seconds.npy"
 
-    if reward_npy.exists():
-        water_times = np.load(reward_npy).flatten()
-        logger.info(f"Loaded {len(water_times)} reward events from reward_seconds.npy")
-    else:
-        logger.warning("reward_seconds.npy not found — falling back to EventDataLoader")
-        if 'event_loader' not in dir():
-            event_loader = EventDataLoader(paths.neural_base)
-        water_times = event_loader.get_event_times_by_type('reward', paths)
+        if lick_npy.exists():
+            lick_times = np.load(lick_npy).flatten()
+            logger.info(f"Loaded {len(lick_times)} lick events from licking_seconds.npy")
+        else:
+            logger.warning("licking_seconds.npy not found — using empty lick array")
+            try:
+                event_loader = EventDataLoader(paths.neural_base)
+                lick_times = event_loader.get_event_times_by_type('licking', paths)
+            except Exception as e:
+                logger.warning(f"EventDataLoader also failed for licking: {e}")
+                lick_times = np.array([])
+
+        if reward_npy.exists():
+            water_times = np.load(reward_npy).flatten()
+            logger.info(f"Loaded {len(water_times)} reward events from reward_seconds.npy")
+        else:
+            logger.warning("reward_seconds.npy not found — using empty reward array")
+            try:
+                if 'event_loader' not in dir():
+                    event_loader = EventDataLoader(paths.neural_base)
+                water_times = event_loader.get_event_times_by_type('reward', paths)
+            except Exception as e:
+                logger.warning(f"EventDataLoader also failed for reward: {e}")
+                water_times = np.array([])
 
     # ------------------------------------------------------------------
     # 8. Load LFP (CSD reference)
@@ -793,6 +836,10 @@ def main():
                         help="Rastermap subset to use (default: msn_fsi)")
     parser.add_argument("--scrolling-window", type=float, default=5.0,
                         help="Width of scrolling window in seconds (default: 5)")
+    parser.add_argument("--skip-events", action="store_true",
+                        help="Skip loading lick/reward events (for mice without behavioral events)")
+    parser.add_argument("--video-path", default=None,
+                        help="Override path to the behavior .avi (e.g. when it lives outside base/Video/)")
 
     args = parser.parse_args()
 
@@ -806,6 +853,8 @@ def main():
         output_fps=args.output_fps,
         rastermap_subset=args.rastermap_subset,
         scrolling_window=args.scrolling_window,
+        skip_events=args.skip_events,
+        video_path=args.video_path,
     )
 
 

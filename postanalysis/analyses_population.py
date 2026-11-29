@@ -1844,6 +1844,319 @@ def calculate_dopamine_peth(paths: DataPaths, event_file_type: str,
         print("  No valid events found for PETH.")
         return None
 
+
+def analyze_cw_ccw_spike_alignment_to_dopamine_peaks(
+    paths: DataPaths,
+    peak_prominence: float = 0.5,
+    min_peak_distance_sec: float = 0.5,
+    peak_smoothing_sec: float = 0.1,
+    time_window_ms: int = 2000,
+    bin_size_ms: int = 20,
+    response_window_sec: float = 0.5,
+    da_high_percentile: float = 50.0,
+    # Legacy CW/CCW params kept for call-site compatibility but unused:
+    corner_order: list = None,
+    peak_assignment_tolerance_sec: float = 0.25,
+    min_peaks_per_direction: int = 5,
+):
+    """
+    Align spikes to all dopamine peaks (direction-agnostic) and characterise
+    per-unit modulation.
+
+    Workflow:
+    1. Detect dF/F peaks with adaptive prominence fallback.
+    2. Split peaks into high / low amplitude groups (median split).
+    3. Compute per-unit PETH and modulation index for all / high / low DA peaks.
+    4. Classify putative D1 (positive modulation) vs D2 (negative) among MSNs.
+    5. Save summary CSV and PETH matrix.
+    6. Plot: population-average PETH by cell type + swarmplot modulation × DA level.
+    """
+    print("Analyzing spike alignment to dopamine peaks...")
+
+    window_sec = time_window_ms / 1000.0
+    bin_size_sec = bin_size_ms / 1000.0
+    half_window = window_sec / 2.0
+    n_bins = int(window_sec / bin_size_sec)
+
+    if n_bins < 2:
+        print("  Error: Invalid PETH configuration (n_bins < 2).")
+        return None
+
+    # --- 1. Load dopamine signal and detect peaks ---
+    try:
+        photometry_loader = PhotometryDataLoader(paths.base_path)
+        da_result = photometry_loader.load(paths.tdt_dff, paths.tdt_raw)
+        da_signal = np.asarray(da_result['dff_values']).flatten()
+        da_times = np.asarray(da_result['dff_timestamps']).flatten()
+
+        if len(da_signal) < 3 or len(da_times) < 3:
+            print("  Error: Dopamine trace is too short for peak analysis.")
+            return None
+
+        da_fs = 1.0 / np.median(np.diff(da_times))
+        distance_samples = max(1, int(min_peak_distance_sec * da_fs))
+
+        if peak_smoothing_sec > 0:
+            sigma_samples = max(1, int(peak_smoothing_sec * da_fs))
+            da_for_peak = gaussian_filter1d(da_signal, sigma=sigma_samples)
+        else:
+            da_for_peak = da_signal
+
+        # Adaptive prominence fallback: sweep from requested down to data-scaled thresholds.
+        p95 = np.percentile(da_for_peak, 95)
+        p05 = np.percentile(da_for_peak, 5)
+        signal_range = float(max(1e-12, p95 - p05))
+
+        prominence_candidates = sorted(
+            {p for p in [
+                float(peak_prominence),
+                float(peak_prominence) * 0.5,
+                float(peak_prominence) * 0.25,
+                signal_range * 0.10,
+                signal_range * 0.05,
+                signal_range * 0.025,
+            ] if np.isfinite(p) and p > 0},
+            reverse=True,
+        )
+
+        best_peak_indices = np.array([], dtype=int)
+        best_peak_properties: dict = {}
+        used_prominence = np.nan
+
+        for prom in prominence_candidates:
+            cur_indices, cur_props = find_peaks(
+                da_for_peak, prominence=prom, distance=distance_samples,
+            )
+            if len(cur_indices) > len(best_peak_indices):
+                best_peak_indices = cur_indices
+                best_peak_properties = cur_props
+                used_prominence = float(prom)
+            if len(cur_indices) >= 10:
+                break
+
+        peak_indices = best_peak_indices
+        peak_properties = best_peak_properties
+
+        if len(peak_indices) == 0:
+            print("  No dopamine peaks detected.")
+            return None
+
+        print(
+            f"  Detected {len(peak_indices)} DA peaks  "
+            f"(prominence used: {used_prominence:.4g}, requested: {peak_prominence:.4g})"
+        )
+
+        peak_times = da_times[peak_indices]
+        peak_amplitudes = da_for_peak[peak_indices]  # smoothed amplitude at each peak
+        peak_prominences = peak_properties.get(
+            'prominences', np.full(len(peak_indices), np.nan)
+        )
+    except Exception as e:
+        print(f"  Error detecting dopamine peaks: {e}")
+        import traceback; traceback.print_exc()
+        return None
+
+    # --- 2. Split peaks into DA-high / DA-low groups (percentile split on amplitude) ---
+    amp_threshold = np.percentile(peak_amplitudes, da_high_percentile)
+    high_mask = peak_amplitudes >= amp_threshold
+    low_mask  = ~high_mask
+    peak_times_high = peak_times[high_mask]
+    peak_times_low  = peak_times[low_mask]
+    print(
+        f"  DA peak split at {da_high_percentile:.0f}th percentile "
+        f"(amplitude ≥ {amp_threshold:.4g}): "
+        f"high={high_mask.sum()}, low={low_mask.sum()}"
+    )
+
+    # Build peak metadata DataFrame
+    df_peaks = pd.DataFrame({
+        'peak_time': peak_times,
+        'peak_amplitude_smoothed': peak_amplitudes,
+        'peak_amplitude_raw': da_signal[peak_indices],
+        'peak_prominence': peak_prominences,
+        'da_level': np.where(high_mask, 'DA High', 'DA Low'),
+    })
+
+    # --- 3. Load spikes ---
+    try:
+        spike_loader = SpikeDataLoader(
+            paths.neural_base_path if paths.neural_base_path else paths.base_path
+        )
+        spike_data = spike_loader.load(paths.kilosort_dir)
+        spike_times_sec = spike_data['spike_times_sec']
+        spike_clusters  = spike_data['spike_clusters']
+        unique_clusters = spike_data['unique_clusters']
+        unit_types      = spike_data['unit_types']
+    except Exception as e:
+        print(f"  Error loading spike data: {e}")
+        return None
+
+    bin_edges   = np.linspace(-half_window, half_window, n_bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+    baseline_mask = (bin_centers >= -response_window_sec) & (bin_centers < 0)
+    response_mask = (bin_centers >= 0)                     & (bin_centers < response_window_sec)
+
+    def _peth_stats(cluster_spikes: np.ndarray, event_times: np.ndarray):
+        """Return (peth_rate, trial_modulations, mean_baseline, mean_response, mean_mod)."""
+        peth_counts = np.zeros(n_bins, dtype=float)
+        trial_mods  = []
+        for t in event_times:
+            i0 = np.searchsorted(cluster_spikes, t - half_window, side='left')
+            i1 = np.searchsorted(cluster_spikes, t + half_window, side='right')
+            if i1 <= i0:
+                trial_mods.append(0.0)
+                continue
+            rel = cluster_spikes[i0:i1] - t
+            hist, _ = np.histogram(rel, bins=bin_edges)
+            peth_counts += hist
+            b = np.sum((rel >= -response_window_sec) & (rel < 0)) / response_window_sec
+            r = np.sum((rel >= 0)                   & (rel < response_window_sec)) / response_window_sec
+            trial_mods.append(r - b)
+
+        n_ev = max(len(event_times), 1)
+        peth_rate  = peth_counts / (n_ev * bin_size_sec)
+        trial_mods = np.array(trial_mods, dtype=float)
+        mb = float(np.mean(peth_rate[baseline_mask])) if np.any(baseline_mask) else np.nan
+        mr = float(np.mean(peth_rate[response_mask])) if np.any(response_mask) else np.nan
+        mm = (mr - mb) if (np.isfinite(mb) and np.isfinite(mr)) else np.nan
+        return peth_rate, trial_mods, mb, mr, mm
+
+    spikes_by_cluster = {
+        cid: np.sort(spike_times_sec[spike_clusters == cid])
+        for cid in unique_clusters
+    }
+
+    # --- 4. Per-unit PETH: all / high / low DA peaks ---
+    peth_all_rows = {}
+    summary_rows  = []
+
+    for cid in tqdm(unique_clusters, desc='  DA-peak PETH'):
+        cs = spikes_by_cluster[cid]
+
+        peth_all,  tmods_all,  mb_all,  mr_all,  mod_all  = _peth_stats(cs, peak_times)
+        peth_high, tmods_high, mb_high, mr_high, mod_high = _peth_stats(cs, peak_times_high)
+        peth_low,  tmods_low,  mb_low,  mr_low,  mod_low  = _peth_stats(cs, peak_times_low)
+
+        # Mann-Whitney U: high vs low modulation
+        p_high_low = np.nan
+        if len(tmods_high) >= 3 and len(tmods_low) >= 3:
+            try:
+                _, p_high_low = scipy_stats.mannwhitneyu(
+                    tmods_high, tmods_low, alternative='two-sided'
+                )
+            except Exception:
+                pass
+
+        raw_type = unit_types.get(cid,
+                   unit_types.get(int(cid),
+                   unit_types.get(str(cid), 'Other')))
+
+        peth_all_rows[cid] = peth_all
+
+        summary_rows.append({
+            'cluster_id':         int(cid),
+            'cell_type':          raw_type,
+            'n_peaks_all':        int(len(peak_times)),
+            'n_peaks_high':       int(high_mask.sum()),
+            'n_peaks_low':        int(low_mask.sum()),
+            'baseline_rate_all':  mb_all,
+            'response_rate_all':  mr_all,
+            'modulation_all':     mod_all,
+            'modulation_high_da': mod_high,
+            'modulation_low_da':  mod_low,
+            'p_high_vs_low':      p_high_low,
+            'significant_da_modulation': bool(
+                np.isfinite(p_high_low) and p_high_low < 0.05
+            ),
+        })
+
+    # --- 5. Save outputs ---
+    output_dir = paths.neural_base / 'post_analysis'
+    output_dir.mkdir(exist_ok=True)
+
+    time_cols = [f"{t:.3f}s" for t in bin_centers]
+    df_peth_all = pd.DataFrame.from_dict(peth_all_rows, orient='index', columns=time_cols)
+    df_peth_all.index.name = 'cluster_id'
+    df_summary  = pd.DataFrame(summary_rows)
+
+    peth_path    = output_dir / 'DA_peak_spike_alignment_peth_all.csv'
+    summary_path = output_dir / 'DA_peak_spike_alignment_summary.csv'
+    peaks_path   = output_dir / 'DA_peak_metadata.csv'
+
+    df_peth_all.to_csv(peth_path)
+    df_summary.to_csv(summary_path, index=False)
+    df_peaks.to_csv(peaks_path, index=False)
+
+    print(f"  Saved PETH matrix (all peaks): {peth_path}")
+    print(f"  Saved unit summary:            {summary_path}")
+    print(f"  Saved DA peak metadata:        {peaks_path}")
+
+    # --- 6. Plots ---
+    try:
+        peth_arr = df_peth_all.values  # (n_units, n_bins)
+
+        # One value per unit: modulation_high_da - modulation_low_da
+        swarm_rows = []
+        for row in summary_rows:
+            ct = row['cell_type']
+            if ct == 'Other':
+                continue
+            hi = row['modulation_high_da']
+            lo = row['modulation_low_da']
+            if np.isfinite(hi) and np.isfinite(lo):
+                swarm_rows.append({
+                    'Cell type': ct,
+                    'ΔModulation (Hz)': hi - lo,
+                })
+        df_swarm = pd.DataFrame(swarm_rows)
+
+        fig, ax = plt.subplots(figsize=(4, 5))
+
+        if not df_swarm.empty:
+            type_order = [t for t in ['MSN', 'FSI']
+                          if t in df_swarm['Cell type'].values]
+            palette = {'MSN': 'royalblue', 'FSI': 'tomato'}
+            sns.swarmplot(
+                data=df_swarm,
+                x='Cell type', y='ΔModulation (Hz)',
+                order=type_order,
+                palette=palette, size=4,
+                ax=ax,
+            )
+            for i, pt in enumerate(type_order):
+                sub = df_swarm.loc[df_swarm['Cell type'] == pt, 'ΔModulation (Hz)'].values
+                if len(sub) == 0:
+                    continue
+                m, s = sub.mean(), sub.std() / np.sqrt(max(len(sub), 1))
+                ax.errorbar(i, m, yerr=s, fmt='_', color='black',
+                            capsize=6, linewidth=2, markersize=14, zorder=5)
+            ax.axhline(0, color='k', linestyle='--', alpha=0.5, linewidth=1)
+            ax.set_title('DA High − DA Low\nFiring Rate Modulation')
+            ax.set_xlabel('')
+            ax.set_ylabel('ΔFiring rate (Hz)')
+            if ax.get_legend():
+                ax.get_legend().remove()
+            ax.grid(True, alpha=0.3, axis='y')
+            sns.despine(ax=ax)
+        else:
+            ax.text(0.5, 0.5, 'No classified units', ha='center', va='center',
+                    transform=ax.transAxes)
+
+        plt.tight_layout()
+        fig_path = output_dir / 'DA_peak_spike_alignment_summary.png'
+        plt.savefig(fig_path, dpi=150)
+        plt.close(fig)
+        print(f"  Saved summary figure: {fig_path}")
+    except Exception as e:
+        print(f"  Could not generate summary figure: {e}")
+        import traceback; traceback.print_exc()
+
+    return {
+        'summary':  df_summary,
+        'peth_all': df_peth_all,
+        'peaks':    df_peaks,
+    }
+
 def analyze_behavioral_switch_response(paths: DataPaths, time_window_ms: int = 4000, corner_order: list = [1, 2, 4, 3]):
     """
     Analyzes neural activity aligned to the 'Behavioral Switch' - the first correct 
@@ -4799,6 +5112,8 @@ def predict_reaction_time_multimodal(paths: DataPaths):
     # Store targets
     rts = np.array([t['rt'] for t in trials])
     y_target = np.log(rts) # Log transform due to classic long-tail RT distribution
+    output_dir = getattr(paths, 'neural_base', getattr(paths, 'base_path', Path('.'))) / 'post_analysis'
+    output_dir.mkdir(exist_ok=True)
     
     # --- 3. Load Multimodal Data and Extract Dynamic Features ---
     
@@ -4921,6 +5236,47 @@ def predict_reaction_time_multimodal(paths: DataPaths):
     except Exception as e:
         print(f"  Warning: Dopamine not processed or missing. {e}")
 
+    # Dedicated RT vs Dopamine-slope correlation output
+    if da_features is not None and da_features.shape[0] == len(rts):
+        da_mean = da_features[:, 0]
+        da_slope = da_features[:, 1]
+        valid_da = np.isfinite(da_slope) & np.isfinite(rts)
+        if np.sum(valid_da) >= 5:
+            try:
+                r_da, p_da = pearsonr(da_slope[valid_da], rts[valid_da])
+
+                df_da_rt = pd.DataFrame({
+                    'rt_sec': rts,
+                    'da_mean': da_mean,
+                    'da_slope': da_slope,
+                    'valid_for_correlation': valid_da.astype(int)
+                })
+                df_da_rt.to_csv(output_dir / 'rt_vs_dopamine_slope_data.csv', index=False)
+
+                plt.figure(figsize=(6.5, 5.5))
+                sns.regplot(
+                    x=da_slope[valid_da],
+                    y=rts[valid_da],
+                    scatter_kws={'alpha': 0.7, 's': 30},
+                    line_kws={'color': 'crimson', 'linewidth': 2}
+                )
+                plt.xlabel('Pre-movement dopamine slope (dF/F per s)')
+                plt.ylabel('Reaction time (s)')
+                plt.title(f'RT vs Dopamine Slope\nr={r_da:.3f}, p={p_da:.3g}, n={np.sum(valid_da)}')
+                plt.grid(alpha=0.25)
+                plt.tight_layout()
+                plt.savefig(output_dir / 'rt_vs_dopamine_slope.png', dpi=300)
+                plt.close()
+
+                with open(output_dir / 'rt_vs_dopamine_slope_stats.txt', 'w') as f:
+                    f.write(f'pearson_r={r_da}\n')
+                    f.write(f'p_value={p_da}\n')
+                    f.write(f'n_valid={int(np.sum(valid_da))}\n')
+
+                print(f"  Saved RT vs DA slope plot to {output_dir / 'rt_vs_dopamine_slope.png'}")
+            except Exception as e:
+                print(f"  Warning: Could not compute RT vs DA slope correlation: {e}")
+
 
     # D) Licking Behavior
     lick_features = np.zeros((len(trials), 2))
@@ -4962,9 +5318,6 @@ def predict_reaction_time_multimodal(paths: DataPaths):
                 best_modality = mod_name
     
     # --- 5. Visualization & Export ---
-    output_dir = getattr(paths, 'neural_base', getattr(paths, 'base_path', Path('.'))) / 'post_analysis'
-    output_dir.mkdir(exist_ok=True)
-    
     df_results = pd.DataFrame.from_dict(results, orient='index')
     if df_results.empty:
         print("  Error: Could not model any modality.")

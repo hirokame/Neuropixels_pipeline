@@ -1,6 +1,5 @@
 tank_dirs = {
-    'Y:\Ayano\TDT_photometry\Tanks\k3546_k00_k00_k00-260107-154030'
-    'Y:\Ayano\TDT_photometry\Tanks\k3549_k00_k00_k00-260107-162843'
+    'Z:\Ayano\TDT_photometry\Tanks\k6095_k00_k00_k00-260629-165443'
 };
 reload = 0;
 chunky_or_not = 0;

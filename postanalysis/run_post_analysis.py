@@ -29,6 +29,7 @@ from analyses_population import (
     calculate_movement_tuning,
     calculate_lfp_peth,
     calculate_dopamine_peth,
+    analyze_cw_ccw_spike_alignment_to_dopamine_peaks,
 
     analyze_behavioral_switch_response,
     analyze_port_to_port_trajectories,
@@ -82,7 +83,17 @@ from analyses_lfp import(
     # analyze_predictive_decoding,
     # analyze_ili_by_port,
 )
-from analyses_openfield import analyze_of_tier1_behavior
+from analyses_openfield import (
+    analyze_of_tier1_behavior,
+    analyze_vame_motif_kinematics,
+    analyze_grooming_kinematics,
+    analyze_grooming_genotype_comparison,
+    analyze_grooming_per_mouse_comparison,
+    analyze_grooming_comparison_combined,
+    analyze_tier1_stereotypy_combined,
+    analyze_tier1_behavior_combined,
+    analyze_pre_transition_neural,
+)
 
 def run_event_tuning_analysis(paths: DataPaths):
     """Run peri-event time histogram analysis."""
@@ -109,10 +120,56 @@ def run_dopamine_peth_analysis(paths: DataPaths):
     calculate_dopamine_peth(paths, event_file_type='licking_bout_start')
     calculate_dopamine_peth(paths, event_file_type='movement_onset')
 
+
+def run_cw_ccw_da_peak_spike_alignment(paths: DataPaths):
+    """Run CW/CCW spike alignment to dopamine peak analysis."""
+    print("Running CW/CCW spike alignment to dopamine peak analysis...")
+    analyze_cw_ccw_spike_alignment_to_dopamine_peaks(paths)
+
 def run_movement_tuning(paths: DataPaths):
     """Run movement-velocity tuning analysis."""
     print("Running movement tuning analysis...")
     calculate_movement_tuning(paths)
+
+def run_motif_kinematics_analysis(paths: DataPaths):
+    """Characterise each VAME motif by DLC kinematics and label its behavior."""
+    print("Running VAME motif kinematics (motif -> behavior) analysis...")
+    analyze_vame_motif_kinematics(paths)
+
+def run_grooming_analysis(paths: DataPaths):
+    """Detect grooming bouts kinematically and emit bout table + video-snippet commands."""
+    print("Running kinematic grooming detection...")
+    analyze_grooming_kinematics(paths)
+
+def run_grooming_comparison_analysis(paths: DataPaths):
+    """Pool grooming summaries across mice and compare WT vs KO."""
+    print("Running grooming WT-vs-KO comparison...")
+    analyze_grooming_genotype_comparison(paths)
+
+def run_grooming_per_mouse_comparison(paths: DataPaths):
+    """One-point-per-mouse grooming WT-vs-KO (mean of days 3-5)."""
+    print("Running per-mouse grooming comparison...")
+    analyze_grooming_per_mouse_comparison(paths)
+
+def run_grooming_combined_comparison(paths: DataPaths):
+    """All-sessions vs per-mouse grooming WT-vs-KO on one shared-scale figure."""
+    print("Running combined grooming comparison (all sessions vs per-mouse)...")
+    analyze_grooming_comparison_combined(paths)
+
+def run_tier1_stereotypy_combined(paths: DataPaths):
+    """All-sessions vs per-mouse tier-1 VAME stereotypy WT-vs-KO, shared-scale figure."""
+    print("Running combined tier-1 stereotypy comparison...")
+    analyze_tier1_stereotypy_combined(paths)
+
+def run_tier1_behavior_combined(paths: DataPaths):
+    """All-sessions vs per-mouse tier-1 DLC-only behavior WT-vs-KO (no VAME); all mice."""
+    print("Running combined tier-1 DLC behavior comparison (no VAME)...")
+    analyze_tier1_behavior_combined(paths)
+
+def run_pre_transition_neural_analysis(paths: DataPaths):
+    """Neural population patterns before grooming entry vs general behavior transitions."""
+    print("Running pre-transition neural pattern analysis...")
+    analyze_pre_transition_neural(paths)
 
 def run_behavioral_switch_analysis(paths: DataPaths):
     """Run behavioral switch analysis."""
@@ -366,6 +423,7 @@ ANALYSIS_FUNCTIONS = {
     'movement_tuning': run_movement_tuning,
     'lfp_peth': run_lfp_peth_analysis,
     'dopamine_peth': run_dopamine_peth_analysis,
+    'cw_ccw_da_peak_spike': run_cw_ccw_da_peak_spike_alignment,
     'behavioral_switch': run_behavioral_switch_analysis,
     'port_to_port': run_port_to_port_analysis,
     'strategy_encoding': run_strategy_encoding_analysis,
@@ -416,8 +474,95 @@ ANALYSIS_FUNCTIONS = {
     # 'predictive_decoding': run_predictive_decoding_analysis,
     # 'ili_by_port': analyze_ili_by_port,
     'of_tier1_behavior': analyze_of_tier1_behavior,
+    'motif_kinematics': run_motif_kinematics_analysis,
+    'grooming': run_grooming_analysis,
+    'grooming_comparison': run_grooming_comparison_analysis,
+    'grooming_per_mouse': run_grooming_per_mouse_comparison,
+    'grooming_combined': run_grooming_combined_comparison,
+    'tier1_stereotypy_combined': run_tier1_stereotypy_combined,
+    'tier1_behavior_combined': run_tier1_behavior_combined,
+    'pre_transition_neural': run_pre_transition_neural_analysis,
     'all': None
 }
+
+
+def _parse_csv_arg(raw: str):
+    """Parse a comma-separated CLI arg into a clean list of tokens."""
+    return [token.strip() for token in str(raw).split(',') if token.strip()]
+
+
+def _resolve_mouse_paths(mice, path_arg, label):
+    """Resolve either a single path for all mice or one path per mouse."""
+    paths = _parse_csv_arg(path_arg)
+    if len(paths) == 0:
+        raise ValueError(f"No values provided for --{label}.")
+    if len(paths) == 1:
+        return [paths[0]] * len(mice)
+    if len(paths) == len(mice):
+        return paths
+    raise ValueError(
+        f"--{label} must be either one path or match the number of mice "
+        f"({len(mice)}). Got {len(paths)} value(s)."
+    )
+
+
+def _run_selected_analyses(paths: DataPaths, args, current_analysis_functions):
+    """Run selected analyses for a single resolved session."""
+    # Validate start_from argument if using 'all'
+    if args.analysis == 'all' and args.start_from and args.start_from not in current_analysis_functions:
+        print(f"Error: --start-from '{args.start_from}' not found in the selected task's analysis functions.")
+        return False
+
+    analyses_to_run = []
+    if args.analysis == 'all':
+        analyses_to_run = ['all']
+    else:
+        requested = [a.strip() for a in args.analysis.split(',') if a.strip()]
+        for req in requested:
+            if req in current_analysis_functions:
+                analyses_to_run.append(req)
+            else:
+                print(f"Error: Analysis '{req}' not implemented for task '{args.task}'")
+                return False
+
+    if 'all' in analyses_to_run:
+        print(f"Running all available analyses for task '{args.task}'...\n")
+
+        skip = True if args.start_from else False
+
+        for name, func in current_analysis_functions.items():
+            if skip:
+                if name == args.start_from:
+                    skip = False
+                    print(f"Resuming from: {name}")
+                else:
+                    continue
+
+            if name != 'all' and func is not None:
+                print(f"\n{'='*60}")
+                print(f"Analysis: {name}")
+                print(f"{'='*60}")
+                try:
+                    func(paths)
+                except Exception as e:
+                    print(f"  Error: {e}")
+                    import traceback
+                    traceback.print_exc()
+    else:
+        for analysis_name in analyses_to_run:
+            func = current_analysis_functions[analysis_name]
+
+            print(f"\n{'='*60}")
+            print(f"Running analysis: {analysis_name}")
+            print(f"{'='*60}\n")
+            try:
+                func(paths)
+            except Exception as e:
+                print(f"Error running analysis: {analysis_name}: {e}")
+                import traceback
+                traceback.print_exc()
+
+    return True
 
 
 def main():
@@ -434,13 +579,13 @@ Examples:
     parser.add_argument(
         '--mouse',
         required=True,
-        help='Mouse ID (e.g., "1818")'
+        help='Mouse ID(s): one value or comma-separated list (e.g., "1818" or "3546,3549")'
     )
     
     parser.add_argument(
         '--day',
         required=True,
-        help='Date in any format (MMDDYYYY, YYYY-MM-DD, YYMMDD, or YYYYMMDD)'
+        help='Day(s): one value or comma-separated list in any supported date format'
     )
     
     parser.add_argument(
@@ -458,13 +603,13 @@ Examples:
     parser.add_argument(
         '--base-path',
         default="E:/Neuropixels/Python/DemoData",
-        help='Base path for all data (default: E:/Neuropixels/Python/DemoData)'
+        help='Base path(s): one value for all mice or comma-separated paths matching --mouse order'
     )
     
     parser.add_argument(
         '--neural-base-path',
         default=None,
-        help='Optional separate path for neural data (defaults to base-path)'
+        help='Optional neural path(s): one value for all mice or comma-separated paths matching --mouse order'
     )
     
     parser.add_argument(
@@ -490,56 +635,40 @@ Examples:
     parser.add_argument(
         '--start-from',
         default=None,
-        choices=list(ANALYSIS_FUNCTIONS.keys()),
         help='Resume analysis from this function (only applies when analysis="all")'
     )
     
     args = parser.parse_args()
     
-    # Validate base path exists
-    if not Path(args.base_path).exists():
-        print(f"Error: Base path '{args.base_path}' does not exist.")
+    mice = _parse_csv_arg(args.mouse)
+    days = _parse_csv_arg(args.day)
+
+    if len(mice) == 0:
+        print("Error: --mouse is empty after parsing.")
+        sys.exit(1)
+    if len(days) == 0:
+        print("Error: --day is empty after parsing.")
         sys.exit(1)
 
-    # Load data
-    print(f"Loading data for mouse {args.mouse}, day {args.day}...")
-    paths = load_session_data(
-        mouse_id=args.mouse,
-        day=args.day,
-        base_path=args.base_path,
-        neural_base_path=args.neural_base_path
-    )
-    
-    if not hasattr(paths, 'base_path'):
-        try:
-            paths.base_path = args.base_path
-        except AttributeError:
-            print("Warning: Could not set base_path on DataPaths object (it might be immutable).")
-
-    if not hasattr(paths, 'neural_base_path'):
-        try:
-            paths.neural_base_path = args.neural_base_path if args.neural_base_path else args.base_path
-        except AttributeError:
-            print("Warning: Could not set neural_base_path on DataPaths object (it might be immutable).")
-
-    # Print summary if requested
-    if args.summary:
-        print_data_summary(paths)
-    
-    # Validate if requested
-    if args.validate:
-        validation = validate_data_paths(paths, required=args.required_data)
-        all_valid = all(validation.values())
-        
-        if not all_valid:
-            print("\nΓÜá∩╕Å  Validation failed:")
-            for data_type, exists in validation.items():
-                status = "Γ£ô" if exists else "Γ£ù"
-                print(f"  {status} {data_type}")
-            print("\nSome required data files are missing. Continuing anyway...\n")
+    try:
+        base_paths = _resolve_mouse_paths(mice, args.base_path, 'base-path')
+        if args.neural_base_path:
+            neural_base_paths = _resolve_mouse_paths(mice, args.neural_base_path, 'neural-base-path')
         else:
-            print("\nΓ£ô All required data files found.\n")
-    
+            neural_base_paths = [None] * len(mice)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
+    for bp in sorted(set(base_paths)):
+        if not Path(bp).exists():
+            print(f"Error: Base path '{bp}' does not exist.")
+            sys.exit(1)
+    for nbp in sorted(set([p for p in neural_base_paths if p])):
+        if not Path(nbp).exists():
+            print(f"Error: Neural base path '{nbp}' does not exist.")
+            sys.exit(1)
+
     # Determine which analysis dictionary to use based on the task
     if args.task and args.task.lower() == 'openfield':
         try:
@@ -551,66 +680,70 @@ Examples:
     else:
         current_analysis_functions = ANALYSIS_FUNCTIONS
 
-    # Validate start_from argument if using 'all'
-    if args.analysis == 'all' and args.start_from and args.start_from not in current_analysis_functions:
-        print(f"Error: --start-from '{args.start_from}' not found in the selected task's analysis functions.")
-        sys.exit(1)
+    # Build per-session run plan: each mouse uses its mapped path and runs all requested days.
+    session_plan = []
+    for i, mouse in enumerate(mice):
+        for day in days:
+            session_plan.append((mouse, day, base_paths[i], neural_base_paths[i]))
 
-    # Run analysis
-    analyses_to_run = []
-    if args.analysis == 'all':
-        analyses_to_run = ['all']
-    else:
-        # Split by comma and strip whitespace
-        requested = [a.strip() for a in args.analysis.split(',')]
-        for req in requested:
-            if req in current_analysis_functions:
-                analyses_to_run.append(req)
-            else:
-                print(f"Error: Analysis '{req}' not implemented for task '{args.task}'")
-                sys.exit(1)
+    print(f"Planned sessions: {len(session_plan)}")
+    for i, (mouse, day, base_path, neural_base_path) in enumerate(session_plan, start=1):
+        print(f"  [{i}/{len(session_plan)}] mouse={mouse}, day={day}, base_path={base_path}, "
+              f"neural_base_path={neural_base_path if neural_base_path else base_path}")
 
-    if 'all' in analyses_to_run:
-        print(f"Running all available analyses for task '{args.task}'...\n")
-        
-        skip = True if args.start_from else False
-        
-        for name, func in current_analysis_functions.items():
-            # Handle resume logic
-            if skip:
-                if name == args.start_from:
-                    skip = False
-                    print(f"Resuming from: {name}")
-                else:
-                    continue
-            
-            if name != 'all' and func is not None:
-                print(f"\n{'='*60}")
-                print(f"Analysis: {name}")
-                print(f"{'='*60}")
-                try:
-                    func(paths)
-                except Exception as e:
-                    print(f"  Γ£ù Error: {e}")
-                    import traceback
-                    traceback.print_exc()
-    else:
-        # Run specific list of analyses
-        for analysis_name in analyses_to_run:
-            func = current_analysis_functions[analysis_name]
-            
-            print(f"\n{'='*60}")
-            print(f"Running analysis: {analysis_name}")
-            print(f"{'='*60}\n")
+    n_ok = 0
+    for i, (mouse, day, base_path, neural_base_path) in enumerate(session_plan, start=1):
+        print(f"\n{'#' * 78}")
+        print(f"Session {i}/{len(session_plan)}: mouse={mouse}, day={day}")
+        print(f"{'#' * 78}")
+        print(f"Loading data for mouse {mouse}, day {day}...")
+
+        try:
+            paths = load_session_data(
+                mouse_id=mouse,
+                day=day,
+                base_path=base_path,
+                neural_base_path=neural_base_path
+            )
+        except Exception as e:
+            print(f"Error loading session mouse={mouse}, day={day}: {e}")
+            import traceback
+            traceback.print_exc()
+            continue
+
+        if not hasattr(paths, 'base_path'):
             try:
-                func(paths)
-            except Exception as e:
-                print(f"Γ£ù Error running analysis: {analysis_name}: {e}")
-                import traceback
-                traceback.print_exc()
-                # Don't exit, try next analysis
+                paths.base_path = base_path
+            except AttributeError:
+                print("Warning: Could not set base_path on DataPaths object (it might be immutable).")
 
-    print("\nAnalysis complete!")
+        if not hasattr(paths, 'neural_base_path'):
+            try:
+                paths.neural_base_path = neural_base_path if neural_base_path else base_path
+            except AttributeError:
+                print("Warning: Could not set neural_base_path on DataPaths object (it might be immutable).")
+
+        if args.summary:
+            print_data_summary(paths)
+
+        if args.validate:
+            validation = validate_data_paths(paths, required=args.required_data)
+            all_valid = all(validation.values())
+
+            if not all_valid:
+                print("\nValidation failed:")
+                for data_type, exists in validation.items():
+                    status = "[OK]" if exists else "[MISSING]"
+                    print(f"  {status} {data_type}")
+                print("\nSome required data files are missing. Continuing anyway...\n")
+            else:
+                print("\nAll required data files found.\n")
+
+        ok = _run_selected_analyses(paths, args, current_analysis_functions)
+        if ok:
+            n_ok += 1
+
+    print(f"\nAnalysis complete! Successful sessions: {n_ok}/{len(session_plan)}")
 if __name__ == "__main__":
     main()
 

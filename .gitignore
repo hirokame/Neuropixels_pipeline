@@ -41,3 +41,8 @@ __pycache__/
 # Ignore macOS hidden resource files
 ._*
 .DS_Store
+# Analysis outputs and caches that live beside the checkout on the external SSD
+# (the analyses themselves now live in the private Shank3B_NP2_DA repository)
+DemoData_4820/
+Shank_*_out*/
+moseq_cache/

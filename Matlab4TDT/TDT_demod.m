@@ -100,7 +100,11 @@ for i = 1:length(fields)
         [handles.(outfieldName465_2), cfg, figs] = quickdemod(F2,Fs,frqs_465);
         [handles.(outfieldName560_1), cfg, figs] = quickdemod(F1,Fs,frqs_560);
         [handles.(outfieldName560_2), cfg, figs] = quickdemod(F2,Fs,frqs_560);
-        handles.Fs = cfg.downsample_fs;
+        % FIX 2026-09-20: quickdemod decimates by an INTEGER factor round(Fs/300), so the true
+        % output rate is Fs/cfg.downsample (6103.5156/20 = 305.1758 Hz), not the nominal 300 Hz.
+        % Saving the nominal value stretched the photometry time axis by 1.7% (~30 s per 30 min).
+        handles.Fs = cfg.demodfs__Hz;
+        handles.Fs_nominal = cfg.downsample_fs;
         handles.Ts{str2num(fieldName(3))} = [0:(length(handles.(outfieldName560_2))-1)]/handles.Fs;
         a = 0;
     end
@@ -182,4 +186,4 @@ try
 catch
     delete(output_file)
     save(output_file,'handles','whole_session_sampleNs','orig_Fs','-v7.3')
-end
+end

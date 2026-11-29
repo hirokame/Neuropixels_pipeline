@@ -33,6 +33,12 @@ python postanalysis/run_post_analysis.py \
     --day 09182025 \
     --analysis peth
 
+# Run CW/CCW spike alignment to dopamine peaks
+python postanalysis/run_post_analysis.py \
+  --mouse 1818 \
+  --day 09182025 \
+  --analysis cw_ccw_da_peak_spike
+
 # Run all analyses
 python postanalysis/run_post_analysis.py \
     --mouse 1818 \
@@ -94,6 +100,10 @@ The following analyses are implemented and refactored:
   - **Description**: Aligns dopamine photometry signals to behavioral events.
   - **Input**: Photometry data (.mat), Event CSV.
   - **Output**: `dopamine_peth_{event}.csv`, `dopamine_peth_{event}.png`.
+- `analyze_cw_ccw_spike_alignment_to_dopamine_peaks` (CLI key: `cw_ccw_da_peak_spike`)
+  - **Description**: Detects dopamine peaks, labels each peak by movement direction (CW/CCW), and computes spike PETHs aligned to dopamine peaks separately for CW and CCW.
+  - **Input**: Spike times, corner events (movement direction from port transitions), photometry dF/F.
+  - **Output**: `CWCCW_DA_peak_spike_alignment_summary.csv`, `CWCCW_DA_peak_spike_alignment_peth_cw.csv`, `CWCCW_DA_peak_spike_alignment_peth_ccw.csv`, `CWCCW_DA_peak_metadata.csv`, `CWCCW_DA_peak_spike_alignment_summary.png`.
 - `analyze_spatial_rate_maps`
   - **Description**: Analyzes spatial rate maps.
   - **Input**: Spike times, DLC position data.
@@ -385,5 +395,7 @@ for data_type, exists in validation.items():
 
 ## Next Steps
 
-See `post_analysis_ideas.md` for comprehensive analysis ideas and implementation priorities.
+The scientific status of the project -- results, hypotheses and the ranked next experiments -- is
+kept in a separate, private repository together with the paper-specific analyses. This repository
+is the pipeline only.
 

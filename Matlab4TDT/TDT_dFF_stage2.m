@@ -45,7 +45,8 @@ end
 
 % other parameters
 Smoothing_Value = 3;
-detrend_sec     = 10;
+detrend_sec     = 120; % FIX 2026-09-20: was 10 s, which high-passed dF/F at ~0.1 Hz and removed slow DA changes
+final_lowpass_Hz = 5;  % FIX 2026-09-20: was hard-coded 1 Hz below, which removed DA transients (sensor kinetics ~100 ms)
 cutoff          = 10;
 
 % Cut first and last ms
@@ -99,14 +100,6 @@ if ~exist(previous_file);
 end
 disp(['TDT_dFF_stage2: Post-LP1 and Calculating dFF for ' check_folder])
 %% Find indexes to include
-% check if the cutting ratio is correct
-whole_session = size(handles.Fi1rOffDmd405_1,1); % in second
-Start_ix = round(handles.Fs*BufferInput(1)/1e3);
-Start_ix = 1;
-End_ix   = round(whole_session-handles.Fs*BufferInput(2)/1e3);
-
-% if this is too low, cut too much
-ratio_analyzed = size(Start_ix:End_ix,2) / whole_session
 %% Modify trial starts timestamps so that whole session shoud be 1
 
 % % default, common parameters calculated in TDTdemod
@@ -118,18 +111,30 @@ fields = fieldnames(handles);
 for i = 1:4
     Ts = handles.Ts{i};
     Ts = Ts/max(Ts); % set the whole recording duration to 1
-    Ts = Ts(Start_ix:End_ix);
     
     fieldName    = ['Fi' num2str(i) 'r']; % Box number = sensor number
     outfieldName4051_orig = [fieldName 'OffDmd405_1'];
     outfieldName4651_orig = [fieldName 'OffDmd465_1'];
     outfieldName4052_orig = [fieldName 'OffDmd405_2'];
     outfieldName5602_orig = [fieldName 'OffDmd560_2'];
+
+    box_total = min([ ...
+        numel(Ts), ...
+        numel(handles.(outfieldName4051_orig)), ...
+        numel(handles.(outfieldName4651_orig)), ...
+        numel(handles.(outfieldName4052_orig)), ...
+        numel(handles.(outfieldName5602_orig)) ...
+    ]);
+
+    Start_ix = 1;
+    End_ix = box_total;
+
     % Extract data from samples between the specified start and end times:
     Signals(i).orig_4051 = handles.(outfieldName4051_orig)(Start_ix:End_ix);
     Signals(i).orig_4651 = handles.(outfieldName4651_orig)(Start_ix:End_ix);
     Signals(i).orig_4052 = handles.(outfieldName4052_orig)(Start_ix:End_ix);
     Signals(i).orig_5602 = handles.(outfieldName5602_orig)(Start_ix:End_ix);
+    Ts = Ts(Start_ix:End_ix);
     
     ch_num = 0;
     for channel_color = [4051 4651 4052 5602]
@@ -138,8 +143,8 @@ for i = 1:4
         fieldnameFilt = ['Filt'     num2str(channel_color)];
 
         Signals(i).(fieldnameFilt) = lowpass_butter_sos_gain1(Signals(i).(fieldnameOrig),...
-                                        handles.Fs,lowpass_order,1);
-        legend_txt = 'LP1Hz';
+                                        handles.Fs,lowpass_order,final_lowpass_Hz);
+        legend_txt = ['LP' num2str(final_lowpass_Hz) 'Hz'];
            
         % plot
         figure(i);set(gcf,'position',[1    69   667   797])
@@ -179,7 +184,10 @@ for i = 1:4
         dFF_raw = DeltaF(Signal,Control,Smoothing_Value);
         hann_size = round(detrend_sec*handles.Fs);
         hann_size = hann_size + ~mod(hann_size,2);
-        dFF_out{i}{pair_n} = dFF_raw - conv(dFF_raw,hann(hann_size)/sum(hann(hann_size)),'same');
+        % edge-normalised moving average (plain 'same' convolution biases the first/last detrend_sec/2)
+        hw = hann(hann_size);
+        baseline = conv(dFF_raw(:),hw,'same') ./ conv(ones(numel(dFF_raw),1),hw,'same');
+        dFF_out{i}{pair_n} = dFF_raw(:) - baseline;
         plot(Ts,dFF_out{i}{pair_n});hold on
         
         % save data for session
