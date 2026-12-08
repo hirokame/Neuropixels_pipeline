@@ -21,8 +21,11 @@ DemoData_3549/
 *.svg
 *.tiff
 
-# SpikeInterface outputs & waveform extractions
-pipeline/spikeinterface_waveform_extraction/
+# SpikeInterface outputs & waveform extractions (the code in that folder is tracked)
+pipeline/spikeinterface_waveform_extraction/analyzer_beh/
+pipeline/spikeinterface_waveform_extraction/analyzer_tag/
+pipeline/spikeinterface_waveform_extraction/DemoReadSGLXData/
+pipeline/spikeinterface_waveform_extraction/*.ipynb
 pipeline/Unitmatch/
 
 # Python cache / misc logs

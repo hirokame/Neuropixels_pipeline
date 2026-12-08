@@ -21,8 +21,10 @@ run_full_pipeline.py     the driver: one session in, all stages out
 Preprocessing/           BombCell.m, SGLXMetaToCoords.m (MATLAB)
 DemoReadSGLXData/        readSGLX.py, used to read NIDQ digital lines and meta files
 Matlab4TDT/              TDT photometry: demodulation and dF/F (needs the bundled pMAT)
-pipeline/Unitmatch/      cross-session unit matching (MATLAB)
-postanalysis/            data_loader.py: loaders for the outputs listed below
+pipeline/Unitmatch/      cross-session unit matching (MATLAB; a modified copy of UnitMatch)
+pipeline/spikeinterface_waveform_extraction/
+                         waveform extraction: a modified SpikeInterface and my_spike_tools.py
+postanalysis/            data_loader.py (loaders for the outputs below) and cell_typing.py
 ```
 
 ## Stages of `run_full_pipeline.py`
@@ -54,10 +56,14 @@ python run_full_pipeline.py --data-root /path/to/data --steps lfp_csd --lfp-refe
 
 ## Known gaps
 
-- **`classify` imports `cell_typing`, which is not in this repository yet.** The stage fails without it.
-- **`spikeinterface` and `waveform_metrics` need code that is git-ignored**
-  (`pipeline/spikeinterface_waveform_extraction/`: `spikeinterface_v2`, `my_spike_tools.py`). Without
-  it these stages log a message and skip, and `classify` then skips for lack of metrics.
+- **`spikeinterface` and `waveform_metrics` run on a modified copy of SpikeInterface**
+  (`pipeline/spikeinterface_waveform_extraction/spikeinterface_v2`), not on the installed package.
+  It is an older code base with four added extensions; which release it started from is not
+  established. See that folder's README. If the copy cannot be imported, these stages log a message
+  and skip instead of failing, and `classify` then skips for lack of metrics.
+- **Cell types are assigned by `postanalysis/cell_typing.py`** (classifier version 2, written to the
+  output CSV). `Shank3B_NP2_DA` holds an identical copy that two of its scripts import directly; the
+  two must be changed together.
 - **The `digital` stage hard-codes the task wiring.** Lines are named 0 = strobe, 1 = licking,
   2 = reward, 4 = Trialstart, `--stim-line` (7) = stimulation, and all but the strobe are extracted
   only with `--tagging`. A session whose wiring differs needs `--digital-lines`.
