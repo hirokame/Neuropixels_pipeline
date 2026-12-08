@@ -1,8 +1,6 @@
 """
-Post-analysis pipeline for Neuropixels + behavioral data.
-
-This package provides tools for loading and analyzing multi-modal neural
-and behavioral data from the CW/CCW navigation task.
+Loaders for the pipeline's outputs: spikes, LFP, DeepLabCut, photometry, strobe and VAME,
+plus the per-session path lookup. Task-specific analyses live in their own repositories.
 """
 
 from .data_loader import (
