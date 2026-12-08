@@ -67,6 +67,27 @@ python run_full_pipeline.py --data-root /path/to/data --steps lfp_csd --lfp-refe
 - **The `digital` stage hard-codes the task wiring.** Lines are named 0 = strobe, 1 = licking,
   2 = reward, 4 = Trialstart, `--stim-line` (7) = stimulation, and all but the strobe are extracted
   only with `--tagging`. A session whose wiring differs needs `--digital-lines`.
+- **`stimulation_seconds.npy` is not "light", and the name is wrong.** On the CW/CCW corner-task rig
+  the stim line carries three different kinds of event in one session, and `extract_digital_io`
+  (`run_full_pipeline.py`, the `label_map` near line 812) puts all of them in the same file:
+  1. ~50 ms protocol start / end markers;
+  2. epochs longer than 1 s — on mouse 1818 these are the Bonsai `Stim` column, a **task-state flag**
+     (on at a water inside a CCW block, off exactly at the block end, 14/14 blocks, never during CW)
+     with **no light delivered**; on 5972 09-09 / 09-10 they are instead a fixed 600 s ON / 600 s OFF
+     protocol. Which of the two a session has cannot be told from the file;
+  3. short pulses in regular trains — **only these are light** (1818: 1.9 ms x 10 at 10 Hz, 20 trains,
+     after Bonsai has stopped).
+
+  Verified 2026-12-08 by decoding the raw NIDQ digital word; `CWCCW_NP2_DA/decode_nidq_lines.py`
+  reproduces it, and `CWCCW_NP2_DA/CLAUDE.md` items 4–5 hold the detail. The existing
+  `--stim-protocol-cleanup` / `--stim-min-ibi` / `--stim-max-ibi` options are a partial workaround for
+  the same problem. **Intended fix (not done):** write the >1 s epochs to `taskflag_seconds.npy` /
+  `taskflag_off_seconds.npy` and keep `stimulation_seconds.npy` for the train pulses only; put the
+  classifier in `postanalysis/data_loader.py` so existing (mixed) files can be split at read time, and
+  update the readers — `run_full_pipeline.py` lines ~702 and ~927,
+  `pipeline/spikeinterface_waveform_extraction/extract_si2.py`, and in `Shank3B_NP2_DA`
+  `Shank_lfp_tagged.py`, `Shank_lfp_csd.py`, `Shank_lfp_task5972.py`, `Shank_msn_tan_inhib.py`,
+  `Shank_msn_tan_inhib_task.py`, `Shank_msn_tan_tagged.py`, `Shank_tan_coinc.py`, `Shank_seven_mice.py`.
 - CatGT and TPrime default to Windows install paths (`--catgt-dir`, `--tprime-exe`).
 
 ## Dopamine photometry (TDT)
