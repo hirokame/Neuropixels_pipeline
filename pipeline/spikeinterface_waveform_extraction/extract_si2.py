@@ -141,7 +141,15 @@ spike_seconds_path_list = [os.path.join(sd, kilosort_dir, "spike_seconds.npy") f
 stimulation_seconds_path_list = [os.path.join(sd, kilosort_dir, "stimulation_seconds.npy") for sd in spike_dir]
 spike_times_list = [np.load(os.path.join(sd, kilosort_dir, "spike_times.npy")) for sd in spike_dir]
 
-stimulation_seconds_list = [np.load(sd+'/kilosort4/stimulation_seconds.npy') for sd in spike_dir]
+# The stim line (NIDQ digital line 7) also carries protocol markers and >1 s epochs that are not light.
+# Load it through the splitter (postanalysis/data_loader.py) and keep the light pulses only: the regular
+# pulse series, i.e. the single pulses every 2 s and the 10 Hz trains. NOTE: the index arithmetic further
+# down (the first 120 entries = single pulses, then 20 trains x 10) was written assuming that markers and
+# epochs were absent from this array; it is left as it was.
+_postanalysis = (Path(__file__).resolve().parents[2] if '__file__' in globals() else Path.cwd().parents[1]) / 'postanalysis'
+sys.path.append(str(_postanalysis))
+from data_loader import load_stim_line
+stimulation_seconds_list = [load_stim_line(sd+'/kilosort4')['pulse_on'] for sd in spike_dir]
 spike_seconds_adj_list = [np.load(sd+'/kilosort4/spike_seconds_adj.npy') for sd in spike_dir]
 spike_clusters_list = [np.load(sd+'/kilosort4/spike_clusters.npy') for sd in spike_dir]
 spike_label_list = [pd.read_csv(sd+'/kilosort4qMetrics/templates._bc_unit_labels.tsv', sep='\t') for sd in spike_dir]
@@ -150,6 +158,7 @@ mua_units_list = [sl[sl["unitType"] == 2].index for sl in spike_label_list]
 
 print(good_units_list[0].shape)
 
+# sample indices of the same line; NOT split (every edge in an old folder). Only assigned below, never used.
 stimulation_times_list = [np.load(sd+'/kilosort4/stimulation_times.npy') for sd in spike_dir]
 
 

@@ -60,6 +60,205 @@ def _np_load(path, **kw):
     return np.load(io.BytesIO(_read_bytes_tolerant(path)), **kw)
 
 
+# ---------------------------------------------------------------------------------------------
+# The NIDQ "stim" line (digital line 7): three kinds of event on one line
+# ---------------------------------------------------------------------------------------------
+# Folders written before 2026-12-08 hold every edge of the line in stimulation_seconds.npy /
+# stimulation_off_seconds.npy. The server is read-only, so those files stay mixed and are split
+# here, when they are read. Folders written since then hold the classes in separate files (see
+# load_stim_line). numpy only: nothing below needs pandas, h5py or SpikeInterface.
+
+def _pair_edges(on: np.ndarray, off: np.ndarray) -> np.ndarray:
+    """The falling edge that closes each rising edge (both sorted): the first ``off >= on`` that
+    comes before the next rising edge. NaN where there is none (the line is still high when the
+    recording ends, or an edge is missing from the file)."""
+    out = np.full(on.size, np.nan)
+    if on.size == 0 or off.size == 0:
+        return out
+    j = np.searchsorted(off, on, side="left")
+    ok = j < off.size
+    out[ok] = off[j[ok]]
+    out[out >= np.r_[on[1:], np.inf]] = np.nan
+    return out
+
+
+def _regular_runs(t: np.ndarray, w: np.ndarray, gap_s: float, n_min: int, cv_max: float) -> List[np.ndarray]:
+    """Index arrays of the regular runs in the sorted pulse times ``t`` (widths ``w``).
+
+    Pulses with no gap above gap_s form a group. A group is cut wherever an interval differs from
+    the group's median interval by more than cv_max, and wherever two neighbours differ in width
+    by more than a factor of 3 (a 50 ms marker right beside a train of 2 ms pulses; a pulse
+    generator repeats its width). A stretch of >= n_min pulses with an inter-pulse-interval CV
+    below cv_max is a run."""
+    runs: List[np.ndarray] = []
+    n_min = max(int(n_min), 2)
+    if t.size < n_min:
+        return runs
+    for g in np.split(np.arange(t.size), np.flatnonzero(np.diff(t) > gap_s) + 1):
+        if g.size < n_min:
+            continue
+        d = np.diff(t[g])
+        med = float(np.median(d))
+        a, b = w[g][:-1], w[g][1:]
+        cut = (np.abs(d - med) > cv_max * med) | (np.maximum(a, b) > 3.0 * np.minimum(a, b) + 1e-4)
+        for s in np.split(g, np.flatnonzero(cut) + 1):
+            if s.size < n_min:
+                continue
+            ds = np.diff(t[s])
+            if np.mean(ds) > 0 and np.std(ds) / np.mean(ds) < cv_max:
+                runs.append(s)
+    return runs
+
+
+def _train_ids(t: np.ndarray, w: np.ndarray, train_gap_s: float, train_min: int, train_cv: float,
+               slow_gap_s: Optional[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """Train index of each short pulse (-1 = in no regular series) and the median inter-pulse
+    interval of each train. ``t`` sorted onsets, ``w`` widths. Trains are numbered in time order."""
+    tid = np.full(t.size, -1, dtype=int)
+    runs = _regular_runs(t, w, train_gap_s, train_min, train_cv)
+    if slow_gap_s is not None and slow_gap_s > train_gap_s:
+        taken = np.zeros(t.size, dtype=bool)
+        for r in runs:
+            taken[r] = True
+        rest = np.flatnonzero(~taken)
+        runs += [rest[r] for r in _regular_runs(t[rest], w[rest], slow_gap_s, train_min, train_cv)]
+    runs.sort(key=lambda r: t[r[0]])
+    for k, r in enumerate(runs):
+        tid[r] = k
+    ipi = np.array([np.median(np.diff(t[r])) for r in runs], dtype=float)
+    return tid, ipi
+
+
+def split_stim_line(on, off=None, long_s: float = 1.0, train_gap_s: float = 1.0, train_min: int = 5,
+                    train_cv: float = 0.15, slow_gap_s: Optional[float] = 3.0,
+                    t_end: Optional[float] = None) -> Dict[str, np.ndarray]:
+    """Split the edges of the NIDQ stim line (digital line 7) into the three kinds of event it carries.
+
+    The pipeline used to write every rising edge of this line to ``stimulation_seconds.npy`` and
+    call it stimulation. Decoding the raw digital word (2026-12-08, mice 1818 and 5972; see
+    ``CWCCW_NP2_DA/decode_nidq_lines.py``) showed that one session can hold all of:
+
+    ``epoch_on``, ``epoch_off``
+        Every ON longer than ``long_s``. **These are NOT known to be light.** On mouse 1818 they are
+        the Bonsai ``Stim`` column, a task-state flag with no light delivered; on 5972 09-09 / 09-10
+        they are a fixed 600 s ON / 600 s OFF protocol. The file cannot say which of the two a
+        session has, so call them "line-7 epoch (protocol or task flag; not known to be light)".
+        A line that is still high when the recording ends is an epoch whose ``epoch_off`` is
+        ``t_end`` if that is given and NaN otherwise.
+    ``pulse_on``, ``pulse_off``, ``train_id``, ``train_ipi_s``
+        Short pulses (<= ``long_s``) that belong to a regular series: at least ``train_min`` pulses
+        of one width with an inter-pulse-interval CV below ``train_cv`` (a series is cut where an
+        interval leaves the median by more than ``train_cv`` or the width jumps by more than a
+        factor of 3, so a marker beside a train stays a marker). Only a pulse generator is that
+        regular, so these are the events that are certainly light (opto-tagging). Two passes:
+        (1) pulses no more than ``train_gap_s`` apart, e.g. 1.9 ms x 10 at 10 Hz (thresholds as in
+        ``decode_nidq_lines.py`` and ``Shank_5972_light_artefact.py``); (2) among the short pulses
+        left over, pulses no more than ``slow_gap_s`` apart, e.g. the isolated ~1 ms tagging pulses
+        given every 2 s on 9153 / 9302 before the 10 Hz trains. ``slow_gap_s=None`` switches the
+        second pass off, and those pulses then fall under ``marker_*``.
+        ``train_id[i]`` is the series of pulse ``i`` (numbered in time order); ``train_ipi_s[k]`` is
+        the median inter-pulse interval of series ``k`` (0.1 for a 10 Hz train, 2.0 for the single
+        pulses), which is what tells a train from a series of isolated pulses.
+    ``marker_on``, ``marker_off``
+        Every other short pulse: the ~50 ms protocol start / end markers, stray pulses before a
+        protocol starts, and any rising edge whose falling edge is missing (``marker_off`` NaN).
+        Not known to be light either.
+
+    Parameters
+    ----------
+    on, off : rising and falling edge times in seconds. They need not be sorted. ``off`` may be
+        shorter than ``on``; each rising edge is paired with the first falling edge that comes
+        before the next rising edge. ``off=None`` (no off file) gives every event a nominal width
+        of 1 ms, as the old readers did, so nothing can be recognised as an epoch.
+    long_s : an ON longer than this is an epoch.
+    train_gap_s, train_min, train_cv : the fast pass. A series at exactly ``train_gap_s`` between
+        pulses sits on the boundary of the two passes; move ``train_gap_s`` for such a protocol.
+    slow_gap_s : the largest interval inside a series of isolated pulses, or None.
+    t_end : end of the recording (s), used only to close an epoch that is still open.
+
+    Every array is sorted by onset; within a class ``*_on[i]`` and ``*_off[i]`` are one event.
+    """
+    on = np.asarray(on, dtype=float).ravel()
+    on = np.sort(on[np.isfinite(on)])
+    if off is None:
+        off_of = on + 0.001
+    else:
+        off = np.asarray(off, dtype=float).ravel()
+        off_of = _pair_edges(on, np.sort(off[np.isfinite(off)]))
+    w = off_of - on
+    is_epoch = np.isfinite(w) & (w > long_s)
+    is_short = np.isfinite(w) & (w <= long_s)
+    if on.size and not np.isfinite(w[-1]):          # still high at the end of the recording
+        is_epoch[-1] = True
+        if t_end is not None:
+            off_of[-1] = float(t_end)
+    tid = np.full(on.size, -1, dtype=int)
+    tid[is_short], ipi = _train_ids(on[is_short], w[is_short], train_gap_s, train_min, train_cv, slow_gap_s)
+    is_pulse = tid >= 0
+    is_marker = ~is_epoch & ~is_pulse
+    return dict(
+        epoch_on=on[is_epoch], epoch_off=off_of[is_epoch],
+        pulse_on=on[is_pulse], pulse_off=off_of[is_pulse], train_id=tid[is_pulse], train_ipi_s=ipi,
+        marker_on=on[is_marker], marker_off=off_of[is_marker],
+    )
+
+
+def load_stim_line(kilosort_dir, long_s: float = 1.0, train_gap_s: float = 1.0, train_min: int = 5,
+                   train_cv: float = 0.15, slow_gap_s: Optional[float] = 3.0,
+                   t_end: Optional[float] = None) -> Dict[str, np.ndarray]:
+    """Read the stim line of a session from its Kilosort folder; returns the dict of ``split_stim_line``.
+
+    Old folders (every edge in ``stimulation_seconds.npy`` / ``stimulation_off_seconds.npy``) are
+    split here. A folder that has ``taskflag_seconds.npy`` was written by the ``digital`` stage after
+    2026-12-08 and already holds the classes apart: ``stimulation[_off]_seconds.npy`` = the pulses,
+    ``taskflag[_off]_seconds.npy`` = the epochs, ``stimmarker[_off]_seconds.npy`` = the markers
+    (and ``stimline_all[_off]_seconds.npy`` = every edge, which this function does not need). There
+    the files decide the class, and a pulse that is in no regular series gets ``train_id`` -1.
+    A folder without ``stimulation_seconds.npy`` gives empty arrays. ``epoch_*`` is NOT known to be
+    light: read the docstring of ``split_stim_line`` before using it.
+    """
+    d = Path(kilosort_dir)
+
+    def rd(name):
+        p = d / name
+        return np.sort(_np_load(p, allow_pickle=True).ravel().astype(float)) if p.exists() else None
+
+    def rd0(name):
+        v = rd(name)
+        return np.zeros(0) if v is None else v
+
+    if (d / "taskflag_seconds.npy").exists():
+        pon, eon, mon = rd0("stimulation_seconds.npy"), rd0("taskflag_seconds.npy"), rd0("stimmarker_seconds.npy")
+        eoff = _pair_edges(eon, rd0("taskflag_off_seconds.npy"))
+        if eon.size and not np.isfinite(eoff[-1]) and t_end is not None:
+            eoff[-1] = float(t_end)
+        poff = _pair_edges(pon, rd0("stimulation_off_seconds.npy"))
+        tid, ipi = _train_ids(pon, poff - pon, train_gap_s, train_min, train_cv, slow_gap_s)
+        return dict(
+            epoch_on=eon, epoch_off=eoff,
+            pulse_on=pon, pulse_off=poff, train_id=tid, train_ipi_s=ipi,
+            marker_on=mon, marker_off=_pair_edges(mon, rd0("stimmarker_off_seconds.npy")),
+        )
+    on = rd("stimulation_seconds.npy")
+    if on is None:
+        return split_stim_line(np.zeros(0), np.zeros(0))
+    return split_stim_line(on, rd("stimulation_off_seconds.npy"), long_s=long_s, train_gap_s=train_gap_s,
+                           train_min=train_min, train_cv=train_cv, slow_gap_s=slow_gap_s, t_end=t_end)
+
+
+def stim_line_intervals(stim: Dict[str, np.ndarray], kinds=("pulse", "marker", "epoch"),
+                        open_end: float = np.inf) -> Tuple[np.ndarray, np.ndarray]:
+    """(on, off) of the chosen kinds of a ``split_stim_line`` dict, sorted by onset. For code that
+    keeps away from the line whatever it carried: the default is every event, which is what the
+    mixed file gave. An event whose falling edge is unknown ends at ``open_end`` (default: never,
+    so the rest of the recording is excluded)."""
+    on = np.concatenate([np.asarray(stim[f"{k}_on"], dtype=float) for k in kinds] or [np.zeros(0)])
+    off = np.concatenate([np.asarray(stim[f"{k}_off"], dtype=float) for k in kinds] or [np.zeros(0)])
+    off = np.where(np.isfinite(off), off, open_end)
+    o = np.argsort(on, kind="stable")
+    return on[o], off[o]
+
+
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

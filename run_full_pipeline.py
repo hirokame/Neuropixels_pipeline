@@ -702,7 +702,11 @@ def run_spikeinterface_extract(
                     stim_path = session["ks_dir"] / "stimulation_seconds.npy"
                     if stim_path.exists():
                         import numpy as np
-                        stim_times = np.load(stim_path)
+                        from data_loader import load_stim_line  # type: ignore
+                        # Light pulses only (regular pulse series). The stim line also carries protocol
+                        # markers and >1 s epochs that are not known to be light; an old folder holds
+                        # them all in stimulation_seconds.npy and load_stim_line splits them.
+                        stim_times = load_stim_line(session["ks_dir"])["pulse_on"]
                         fs = rec_main.get_sampling_frequency()
 
                         # Adjust stim times to g1 timeframe (tcat relative -> g1 relative)
@@ -733,7 +737,9 @@ def run_spikeinterface_extract(
                                 
                                 new_spikes[uid] = spikes[valid_mask]
 
-                        sorting_to_use = si.NumpySorting.from_unit_dict(new_spikes, sampling_frequency=fs)
+                            sorting_to_use = si.NumpySorting.from_unit_dict(new_spikes, sampling_frequency=fs)
+                        else:
+                            log(f"[{session['session_name']}] no light pulses in the g1 part; analyzer_tag uses all g1 spikes")
 
                     an_tag = si.create_sorting_analyzer(
                         sorting_to_use, rec_tag, format="binary_folder",
@@ -798,13 +804,23 @@ def extract_digital_io(
         log(f"[{session['session_name']}] DemoReadSGLXData not available ({exc}), skipping digital extraction")
         return
 
+    dLineList = digital_lines if digital_lines else ([0, 1, 2, 4, stim_line] if tagging else [0])
+    split_stim_line = None
+    if stim_line in dLineList:
+        # The stim line carries markers, >1 s epochs and light pulses; they are written apart.
+        try:
+            from data_loader import split_stim_line  # type: ignore
+        except Exception as exc:
+            log(f"[{session['session_name']}] postanalysis/data_loader.py not importable ({exc}); "
+                f"the stim line cannot be split, skipping digital extraction")
+            return
+
     # Get NIDQ sampling rate
     nidq_meta = readMeta(nidq_bin)
     nidq_sRate = SampRate(nidq_meta)
     rawData = makeMemMapRaw(str(nidq_bin), nidq_meta)
     nChan, nFileSamp = rawData.shape
 
-    dLineList = digital_lines if digital_lines else ([0, 1, 2, 4, stim_line] if tagging else [0])
     firstSamp = 0
     lastSamp = nFileSamp - 1
     digArray = ExtractDigital(rawData, firstSamp, lastSamp, 0, dLineList, nidq_meta)
@@ -824,6 +840,10 @@ def extract_digital_io(
             secs_on = times_on / nidq_sRate
             times_off = np.where((arr[:-1] == 1) & (arr[1:] == 0))[0]
             secs_off = times_off / nidq_sRate
+
+            # Every edge of the line, before any cleanup: stimline_all[_off]. Nothing is lost.
+            all_times_on, all_times_off = times_on, times_off
+            protocol_start = None
 
             if stim_protocol_cleanup and len(secs_on) >= stim_min_pulses:
                 intervals = np.diff(secs_on)
@@ -849,13 +869,45 @@ def extract_digital_io(
                         first_off_idx = np.searchsorted(times_off, first_valid_on_time)
                         times_off = times_off[first_off_idx:]
                         secs_off = secs_off[first_off_idx:]
+                    if len(secs_on) > 0:
+                        protocol_start = secs_on[0]
                 else:
                     log(f"[{session['session_name']}] WARNING: Could not find stimulation protocol start pattern. Using all pulses.")
-            
-            event_seconds[label] = secs_on
-            event_times[label] = times_on
-            event_seconds[f"{label}_off"] = secs_off
-            event_times[f"{label}_off"] = times_off
+
+            # Split the line (postanalysis/data_loader.py, split_stim_line): '{label}' keeps the light
+            # pulses only (regular pulse series); the >1 s epochs go to 'taskflag' (a protocol or a
+            # task-state flag - NOT known to be light) and the remaining short pulses to 'stimmarker'.
+            # The split uses every edge; --stim-protocol-cleanup then only drops the pulses before
+            # the protocol start it found, so an epoch or marker before that start is still written.
+            parts = split_stim_line(all_times_on / nidq_sRate, all_times_off / nidq_sRate)
+            keep = np.ones(len(parts["pulse_on"]), dtype=bool)
+            if protocol_start is not None:
+                keep = parts["pulse_on"] >= protocol_start
+                log(f"[{session['session_name']}] --stim-protocol-cleanup: dropped {int((~keep).sum())} light pulses before the protocol start")
+            n_trains = len(np.unique(parts["train_id"][keep]))
+            log(f"[{session['session_name']}] stim line {line}: {int(keep.sum())} light pulses in {n_trains} regular series, "
+                f"{len(parts['epoch_on'])} epochs >1 s (protocol or task flag; not known to be light), "
+                f"{len(parts['marker_on'])} markers / other short pulses")
+
+            def to_samples(secs):
+                # edge times came from integer samples / nidq_sRate, so this is exact; an epoch still
+                # open at the end of the file has no falling edge (NaN) and is left out of the off file
+                secs = np.asarray(secs, dtype=float)
+                return np.rint(secs[np.isfinite(secs)] * nidq_sRate).astype(np.int64)
+
+            for name, t_on, t_off in (
+                (label, parts["pulse_on"][keep], parts["pulse_off"][keep]),
+                ("taskflag", parts["epoch_on"], parts["epoch_off"]),
+                ("stimmarker", parts["marker_on"], parts["marker_off"]),
+            ):
+                event_times[name] = to_samples(t_on)
+                event_times[f"{name}_off"] = to_samples(t_off)
+                event_seconds[name] = event_times[name] / nidq_sRate
+                event_seconds[f"{name}_off"] = event_times[f"{name}_off"] / nidq_sRate
+            event_times["stimline_all"] = all_times_on
+            event_times["stimline_all_off"] = all_times_off
+            event_seconds["stimline_all"] = all_times_on / nidq_sRate
+            event_seconds["stimline_all_off"] = all_times_off / nidq_sRate
         else:
             secs_on = times_on / nidq_sRate
             event_seconds[label] = secs_on
@@ -938,8 +990,13 @@ def build_spike_mask(
 
     import numpy as np  # type: ignore
 
+    from data_loader import load_stim_line  # type: ignore
+
     spikes = np.load(spikes_adj)
-    stim_times = np.concatenate([np.load(stim), np.load(stim_off)])
+    # Edges of the light pulses only (regular pulse series). An old folder holds markers and >1 s
+    # epochs in the same files; load_stim_line splits them, and they are no longer masked.
+    stim_parts = load_stim_line(ks_dir)
+    stim_times = np.concatenate([stim_parts["pulse_on"], stim_parts["pulse_off"][np.isfinite(stim_parts["pulse_off"])]])
     mask = np.ones(len(spikes), dtype=bool)
     for t in stim_times:
         mask &= np.abs(spikes - t) > tol
